@@ -1,0 +1,24 @@
+name: Build AutoClick dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dylib
+        run: |
+          clang -fobjc-arc -dynamiclib -arch arm64 \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -miphoneos-version-min=14.0 \
+            -framework UIKit -framework QuartzCore \
+            autoclick.m -o AutoClick.dylib
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoClick-dylib
+          path: AutoClick.dylib
