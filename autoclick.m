@@ -2,14 +2,15 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach/mach_time.h>
 
-// ============================================================
+// ============================================================================
 // MARK: - Global State
-// ============================================================
+// ============================================================================
 static BOOL gIsRunning = NO;
-static float gInterval = 1.0f;      // 0.1 - 10.0 giây
+static float gInterval = 1.0f;
 static NSTimer *gTimer = nil;
-static CGPoint gClickPoint = CGPointZero;
+static CGPoint gClickPoint = {0, 0};
 static BOOL gHasPoint = NO;
 
 static UIWindow *gOverlayWindow = nil;
