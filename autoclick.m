@@ -75,6 +75,7 @@ static UITextField *gTargetInputField = nil;
 + (void)toggleVirtualKbModeAction;
 + (void)backspaceVirtualKbAction;
 + (void)enterVirtualKbAction;
++ (void)sendMessengerMessageAction;
 + (void)refreshMenuUI;
 + (void)raiseOverlayTop;
 @end
@@ -114,6 +115,7 @@ static BOOL IsSystemKeyboardObject(id obj) {
             [clsName containsString:@"InputSetHost"] ||
             [clsName containsString:@"InputViewController"] ||
             [clsName containsString:@"InputWindowController"] ||
+            [clsName containsString:@"KeyboardImpl"] ||
             [clsName containsString:@"UIKB"] ||
             [clsName isEqualToString:@"UIKeyboard"]);
 }
@@ -127,12 +129,31 @@ static BOOL IsVirtualKeyboardDescendant(id obj) {
     return NO;
 }
 
+static UIView *CreateZeroInputView(void) {
+    UIView *emptyView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 0.1)];
+    emptyView.hidden = YES;
+    emptyView.alpha = 0.0;
+    emptyView.userInteractionEnabled = NO;
+    return emptyView;
+}
+
 static void PatchResponderInputViewForBlocking(UIResponder *responder, BOOL block) {
-    if (!responder || IsVirtualKeyboardDescendant(responder)) return;
+    if (!responder) return;
     if (![responder respondsToSelector:@selector(inputView)] ||
         ![responder respondsToSelector:@selector(setInputView:)]) {
         return;
     }
+
+    // Ô nhập riêng của bàn phím ảo luôn chặn bàn phím thật để tránh bật keyboard hệ thống khi chạm gõ
+    if (responder == gTargetInputField) {
+        UIView *cur = [responder valueForKey:@"inputView"];
+        if (!cur || cur.frame.size.height > 1.0) {
+            [responder setValue:CreateZeroInputView() forKey:@"inputView"];
+        }
+        return;
+    }
+
+    if (IsVirtualKeyboardDescendant(responder)) return;
 
     UIView *currentInput = [responder valueForKey:@"inputView"];
     BOOL hasSaved = [objc_getAssociatedObject(responder, kHasSavedInputViewKey) boolValue];
@@ -143,11 +164,7 @@ static void PatchResponderInputViewForBlocking(UIResponder *responder, BOOL bloc
             objc_setAssociatedObject(responder, kHasSavedInputViewKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (!currentInput || currentInput.frame.size.height > 1.0) {
-            UIView *emptyView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 0.1)];
-            emptyView.hidden = YES;
-            emptyView.alpha = 0.0;
-            emptyView.userInteractionEnabled = NO;
-            [responder setValue:emptyView forKey:@"inputView"];
+            [responder setValue:CreateZeroInputView() forKey:@"inputView"];
             if ([responder respondsToSelector:@selector(reloadInputViews)]) {
                 [(id)responder reloadInputViews];
             }
@@ -218,6 +235,10 @@ static void SyncSystemKeyboardBlockState(void) {
         SetSystemKeyboardViewState(w, gBlockSystemKeyboard);
         ScanAndPatchRespondersInView(w, gBlockSystemKeyboard);
     }
+
+    if (gTargetInputField) {
+        PatchResponderInputViewForBlocking(gTargetInputField, YES);
+    }
 }
 
 static UIWindow *GetTargetKeyWindow(void) {
@@ -279,7 +300,7 @@ static void ShowTapPulseAtPoint(CGPoint point) {
 }
 
 // ============================================================================
-// MARK: - Vietnamese Input Helper (Telex + Direct Accent)
+// MARK: - Vietnamese Input & Messenger Send Helper
 // ============================================================================
 static NSString *ApplyVietnameseToneOrChar(NSString *currentText, NSString *inputChar) {
     if (!gVirtualKbVietnameseMode || !inputChar || inputChar.length == 0) {
@@ -295,7 +316,6 @@ static NSString *ApplyVietnameseToneOrChar(NSString *currentText, NSString *inpu
     NSString *lastStr = [NSString stringWithCharacters:&lastCh length:1];
     NSString *prefix = [base substringToIndex:base.length - 1];
 
-    // Xử lý gõ dấu Telex trên ký tự cuối
     NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *telexMap = @{
         @"a": @{@"s": @"á", @"f": @"à", @"r": @"ả", @"x": @"ã", @"j": @"ạ", @"a": @"â", @"w": @"ă"},
         @"A": @{@"s": @"Á", @"f": @"À", @"r": @"Ả", @"x": @"Ã", @"j": @"Ạ", @"a": @"Â", @"w": @"Ă"},
@@ -370,57 +390,132 @@ static UIResponder *FindActiveTextInputResponder(void) {
     return nil;
 }
 
-static void InsertTextToActiveInput(NSString *text) {
+static void SyncTextToHostInputIfAny(NSString *fullText) {
     UIResponder *target = FindActiveTextInputResponder();
-    if (!target && gOverlayWindow && gOverlayWindow.rootViewController) {
-        if (!gTargetInputField && gVirtualKeyboardView) {
-            CGFloat w = gVirtualKeyboardView.bounds.size.width;
-            gTargetInputField = [[UITextField alloc] initWithFrame:CGRectMake(10, 38, w - 20, 30)];
-            gTargetInputField.backgroundColor = [UIColor whiteColor];
-            gTargetInputField.textColor = [UIColor blackColor];
-            gTargetInputField.font = [UIFont systemFontOfSize:14.0];
-            gTargetInputField.layer.cornerRadius = 6.0;
-            gTargetInputField.placeholder = @"Chạm ô khác hoặc gõ thẳng vào đây...";
-            [gVirtualKeyboardView addSubview:gTargetInputField];
-        }
-        if (gTargetInputField) {
-            gTargetInputField.hidden = NO;
-            target = gTargetInputField;
-        }
-    }
-
+    if (!target || target == gTargetInputField) return;
     if ([target isKindOfClass:[UITextField class]]) {
         UITextField *tf = (UITextField *)target;
-        NSString *updated = ApplyVietnameseToneOrChar(tf.text, text);
-        if (updated.length > (tf.text ?: @"").length) {
-            NSString *added = [updated substringFromIndex:(tf.text ?: @"").length];
-            [tf insertText:added];
-        } else {
-            tf.text = updated;
-            [tf sendActionsForControlEvents:UIControlEventEditingChanged];
-        }
-        return;
-    }
-
-    if ([target isKindOfClass:[UITextView class]]) {
+        tf.text = fullText;
+        [tf sendActionsForControlEvents:UIControlEventEditingChanged];
+    } else if ([target isKindOfClass:[UITextView class]]) {
         UITextView *tv = (UITextView *)target;
-        NSString *updated = ApplyVietnameseToneOrChar(tv.text, text);
-        tv.text = updated;
+        tv.text = fullText;
         if (tv.delegate && [tv.delegate respondsToSelector:@selector(textViewDidChange:)]) {
             [tv.delegate textViewDidChange:tv];
         }
-        return;
+    }
+}
+
+static void InsertTextToActiveInput(NSString *text) {
+    if (!gTargetInputField && gVirtualKeyboardView) {
+        CGFloat w = gVirtualKeyboardView.bounds.size.width;
+        gTargetInputField = [[UITextField alloc] initWithFrame:CGRectMake(8, 38, w - 16, 30)];
+        gTargetInputField.backgroundColor = [UIColor whiteColor];
+        gTargetInputField.textColor = [UIColor blackColor];
+        gTargetInputField.font = [UIFont systemFontOfSize:14.0];
+        gTargetInputField.layer.cornerRadius = 6.0;
+        gTargetInputField.placeholder = @"Gõ tiếng Việt (Telex: aa, aw, ee, oo, ow, uw, dd, s/f/r/x/j)...";
+        [gTargetInputField setValue:CreateZeroInputView() forKey:@"inputView"];
+        [gVirtualKeyboardView addSubview:gTargetInputField];
     }
 
-    if ([target conformsToProtocol:@protocol(UIKeyInput)]) {
-        [(id<UIKeyInput>)target insertText:text];
+    if (gTargetInputField) {
+        NSString *current = gTargetInputField.text ?: @"";
+        NSString *updated = ApplyVietnameseToneOrChar(current, text);
+        gTargetInputField.text = updated;
+        [gTargetInputField sendActionsForControlEvents:UIControlEventEditingChanged];
+        SyncTextToHostInputIfAny(updated);
+    }
+
+    UIResponder *target = FindActiveTextInputResponder();
+    if (target && target != gTargetInputField && [target conformsToProtocol:@protocol(UIKeyInput)]) {
+        if (![target isKindOfClass:[UITextField class]] && ![target isKindOfClass:[UITextView class]]) {
+            [(id<UIKeyInput>)target insertText:text];
+        }
     }
 }
 
 static void DeleteBackwardActiveInput(void) {
+    if (gTargetInputField && gTargetInputField.text.length > 0) {
+        NSString *cur = gTargetInputField.text;
+        NSString *trimmed = [cur substringToIndex:cur.length - 1];
+        gTargetInputField.text = trimmed;
+        [gTargetInputField sendActionsForControlEvents:UIControlEventEditingChanged];
+        SyncTextToHostInputIfAny(trimmed);
+    }
+
     UIResponder *target = FindActiveTextInputResponder();
-    if ([target conformsToProtocol:@protocol(UIKeyInput)]) {
-        [(id<UIKeyInput>)target deleteBackward];
+    if (target && target != gTargetInputField && [target conformsToProtocol:@protocol(UIKeyInput)]) {
+        if (![target isKindOfClass:[UITextField class]] && ![target isKindOfClass:[UITextView class]]) {
+            [(id<UIKeyInput>)target deleteBackward];
+        }
+    }
+}
+
+static BOOL TryTriggerSendButtonInView(UIView *view) {
+    if (!view || view == gVirtualKeyboardView || view == gMenuView || [view isDescendantOfView:gVirtualKeyboardView]) {
+        return NO;
+    }
+
+    if ([view isKindOfClass:[UIButton class]] && !view.hidden && view.alpha > 0.05 && view.userInteractionEnabled) {
+        UIButton *btn = (UIButton *)view;
+        NSString *title = [[btn titleForState:UIControlStateNormal] lowercaseString];
+        NSString *accLabel = [[btn accessibilityLabel] lowercaseString];
+        NSString *accId = [[btn accessibilityIdentifier] lowercaseString];
+
+        BOOL looksLikeSend = ([title containsString:@"send"] || [title containsString:@"gửi"] ||
+                              [accLabel containsString:@"send"] || [accLabel containsString:@"gửi"] ||
+                              [accId containsString:@"send"] || [accId containsString:@"composer_send"]);
+        if (looksLikeSend) {
+            [btn sendActionsForControlEvents:UIControlEventTouchDown];
+            [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
+        }
+    }
+
+    for (UIView *sub in view.subviews) {
+        if (TryTriggerSendButtonInView(sub)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void TriggerMessengerSend(void) {
+    NSString *msgToSend = gTargetInputField.text ?: @"";
+    UIResponder *hostTarget = FindActiveTextInputResponder();
+
+    if (hostTarget && hostTarget != gTargetInputField) {
+        if ([hostTarget isKindOfClass:[UITextField class]]) {
+            UITextField *tf = (UITextField *)hostTarget;
+            tf.text = msgToSend;
+            [tf sendActionsForControlEvents:UIControlEventEditingChanged];
+            if (tf.delegate && [tf.delegate respondsToSelector:@selector(textFieldShouldReturn:)]) {
+                [tf.delegate textFieldShouldReturn:tf];
+            }
+            [tf sendActionsForControlEvents:UIControlEventEditingDidEndOnExit];
+        } else if ([hostTarget isKindOfClass:[UITextView class]]) {
+            UITextView *tv = (UITextView *)hostTarget;
+            tv.text = msgToSend;
+            if (tv.delegate && [tv.delegate respondsToSelector:@selector(textViewDidChange:)]) {
+                [tv.delegate textViewDidChange:tv];
+            }
+            if ([tv conformsToProtocol:@protocol(UIKeyInput)]) {
+                [(id<UIKeyInput>)tv insertText:@"\n"];
+            }
+        } else if ([hostTarget conformsToProtocol:@protocol(UIKeyInput)]) {
+            [(id<UIKeyInput>)hostTarget insertText:@"\n"];
+        }
+    }
+
+    UIWindow *kw = GetTargetKeyWindow();
+    if (kw) {
+        TryTriggerSendButtonInView(kw);
+    }
+
+    if (gTargetInputField) {
+        gTargetInputField.text = @"";
+        [gTargetInputField sendActionsForControlEvents:UIControlEventEditingChanged];
     }
 }
 
@@ -568,7 +663,7 @@ static void TapAtPoint(CGPoint point) {
 }
 
 // ============================================================================
-// MARK: - Virtual Keyboard Builder (Kích thước chuẩn bàn phím thật + Tiếng Việt)
+// MARK: - Virtual Keyboard Builder (Kích thước chuẩn bàn phím thật + Tiếng Việt + Nút Gửi)
 // ============================================================================
 static void RebuildVirtualKeyboardKeys(void) {
     if (!gVirtualKeyboardView) return;
@@ -582,7 +677,6 @@ static void RebuildVirtualKeyboardKeys(void) {
     CGFloat w = gVirtualKeyboardView.bounds.size.width;
     CGFloat currentY = 74.0;
 
-    // Hàng phụ tiếng Việt (chữ có dấu / thanh dấu nhanh) khi bật chế độ Tiếng Việt
     if (gVirtualKbVietnameseMode && !gVirtualKbSymbolsMode) {
         NSArray<NSString *> *viQuickKeys = gVirtualKbShiftMode
             ? @[@"Ă", @"Â", @"Đ", @"Ê", @"Ô", @"Ơ", @"Ư", @"Á", @"À", @"Ả", @"Ã", @"Ạ"]
@@ -652,12 +746,13 @@ static void RebuildVirtualKeyboardKeys(void) {
     }
 
     CGFloat bottomY = currentY + rows.count * (keyH + rowGap);
-    CGFloat shiftW = 42.0;
-    CGFloat modeW = 46.0;
-    CGFloat langW = 44.0;
-    CGFloat delW = 44.0;
-    CGFloat retW = 54.0;
-    CGFloat spaceW = MAX(64.0, w - 12.0 - shiftW - modeW - langW - delW - retW - 25.0);
+    CGFloat shiftW = 38.0;
+    CGFloat modeW = 42.0;
+    CGFloat langW = 38.0;
+    CGFloat delW = 38.0;
+    CGFloat retW = 38.0;
+    CGFloat sendW = 54.0;
+    CGFloat spaceW = MAX(52.0, w - 12.0 - shiftW - modeW - langW - delW - retW - sendW - 30.0);
     CGFloat curX = 6.0;
 
     UIButton *shiftBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -665,7 +760,7 @@ static void RebuildVirtualKeyboardKeys(void) {
     shiftBtn.frame = CGRectMake(curX, bottomY, shiftW, keyH);
     [shiftBtn setTitle:@"⇧" forState:UIControlStateNormal];
     [shiftBtn setTitleColor:(gVirtualKbShiftMode ? [UIColor blackColor] : [UIColor whiteColor]) forState:UIControlStateNormal];
-    shiftBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
+    shiftBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
     shiftBtn.backgroundColor = (gVirtualKbShiftMode ? [UIColor whiteColor] : [UIColor colorWithWhite:0.24 alpha:1.0]);
     shiftBtn.layer.cornerRadius = 6.0;
     [shiftBtn addTarget:[AutoClickMultiUI class] action:@selector(toggleVirtualKbShiftAction) forControlEvents:UIControlEventTouchUpInside];
@@ -677,7 +772,7 @@ static void RebuildVirtualKeyboardKeys(void) {
     modeBtn.frame = CGRectMake(curX, bottomY, modeW, keyH);
     [modeBtn setTitle:(gVirtualKbSymbolsMode ? @"ABC" : @"123") forState:UIControlStateNormal];
     [modeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    modeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    modeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
     modeBtn.backgroundColor = [UIColor colorWithWhite:0.24 alpha:1.0];
     modeBtn.layer.cornerRadius = 6.0;
     [modeBtn addTarget:[AutoClickMultiUI class] action:@selector(toggleVirtualKbModeAction) forControlEvents:UIControlEventTouchUpInside];
@@ -689,8 +784,8 @@ static void RebuildVirtualKeyboardKeys(void) {
     langBtn.frame = CGRectMake(curX, bottomY, langW, keyH);
     [langBtn setTitle:(gVirtualKbVietnameseMode ? @"VI" : @"EN") forState:UIControlStateNormal];
     [langBtn setTitleColor:[UIColor cyanColor] forState:UIControlStateNormal];
-    langBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
-    langBtn.backgroundColor = (gVirtualKbVietnameseMode ? [UIColor colorWithWhite:0.20 alpha:1.0] : [UIColor colorWithWhite:0.28 alpha:1.0]);
+    langBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    langBtn.backgroundColor = [UIColor colorWithWhite:0.20 alpha:1.0];
     langBtn.layer.cornerRadius = 6.0;
     [langBtn addTarget:[AutoClickMultiUI class] action:@selector(toggleVirtualKbLangAction) forControlEvents:UIControlEventTouchUpInside];
     [gVirtualKeyboardView addSubview:langBtn];
@@ -699,9 +794,9 @@ static void RebuildVirtualKeyboardKeys(void) {
     UIButton *spaceBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     spaceBtn.tag = 2002;
     spaceBtn.frame = CGRectMake(curX, bottomY, spaceW, keyH);
-    [spaceBtn setTitle:(gVirtualKbVietnameseMode ? @"Tiếng Việt (Telex)" : @"Space") forState:UIControlStateNormal];
+    [spaceBtn setTitle:(gVirtualKbVietnameseMode ? @"Tiếng Việt" : @"Space") forState:UIControlStateNormal];
     [spaceBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    spaceBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    spaceBtn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
     spaceBtn.backgroundColor = [UIColor colorWithWhite:0.36 alpha:1.0];
     spaceBtn.layer.cornerRadius = 6.0;
     [spaceBtn addTarget:[AutoClickMultiUI class] action:@selector(virtualKeyPressed:) forControlEvents:UIControlEventTouchUpInside];
@@ -713,7 +808,7 @@ static void RebuildVirtualKeyboardKeys(void) {
     delBtn.frame = CGRectMake(curX, bottomY, delW, keyH);
     [delBtn setTitle:@"⌫" forState:UIControlStateNormal];
     [delBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    delBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
+    delBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
     delBtn.backgroundColor = [UIColor colorWithWhite:0.24 alpha:1.0];
     delBtn.layer.cornerRadius = 6.0;
     [delBtn addTarget:[AutoClickMultiUI class] action:@selector(backspaceVirtualKbAction) forControlEvents:UIControlEventTouchUpInside];
@@ -725,11 +820,23 @@ static void RebuildVirtualKeyboardKeys(void) {
     retBtn.frame = CGRectMake(curX, bottomY, retW, keyH);
     [retBtn setTitle:@"↵" forState:UIControlStateNormal];
     [retBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    retBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
-    retBtn.backgroundColor = [UIColor systemBlueColor];
+    retBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+    retBtn.backgroundColor = [UIColor colorWithWhite:0.26 alpha:1.0];
     retBtn.layer.cornerRadius = 6.0;
     [retBtn addTarget:[AutoClickMultiUI class] action:@selector(enterVirtualKbAction) forControlEvents:UIControlEventTouchUpInside];
     [gVirtualKeyboardView addSubview:retBtn];
+    curX += retW + 5.0;
+
+    UIButton *sendBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    sendBtn.tag = 2006;
+    sendBtn.frame = CGRectMake(curX, bottomY, sendW, keyH);
+    [sendBtn setTitle:@"GỬI" forState:UIControlStateNormal];
+    [sendBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    sendBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    sendBtn.backgroundColor = [UIColor systemBlueColor];
+    sendBtn.layer.cornerRadius = 6.0;
+    [sendBtn addTarget:[AutoClickMultiUI class] action:@selector(sendMessengerMessageAction) forControlEvents:UIControlEventTouchUpInside];
+    [gVirtualKeyboardView addSubview:sendBtn];
 }
 
 static void BuildVirtualKeyboardIfNeeded(void) {
@@ -737,7 +844,6 @@ static void BuildVirtualKeyboardIfNeeded(void) {
     UIView *root = gOverlayWindow.rootViewController.view;
     CGRect b = root.bounds;
 
-    // Kích thước sát bàn phím thật iOS (rộng gần hết màn hình, cao ~286pt)
     CGFloat w = b.size.width - 6.0;
     CGFloat h = 286.0;
     CGFloat x = 3.0;
@@ -763,7 +869,7 @@ static void BuildVirtualKeyboardIfNeeded(void) {
     [header addGestureRecognizer:kbPan];
 
     UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 5, w - 60, 22)];
-    lbl.text = @"Bàn phím ảo iOS + Tiếng Việt (Kéo để dời)";
+    lbl.text = @"Bàn phím ảo iOS + Tiếng Việt + Nút GỬI";
     lbl.textColor = [UIColor systemTealColor];
     lbl.font = [UIFont boldSystemFontOfSize:12.0];
     [header addSubview:lbl];
@@ -780,7 +886,8 @@ static void BuildVirtualKeyboardIfNeeded(void) {
     gTargetInputField.textColor = [UIColor blackColor];
     gTargetInputField.font = [UIFont systemFontOfSize:14.0];
     gTargetInputField.layer.cornerRadius = 6.0;
-    gTargetInputField.placeholder = @"Gõ tiếng Việt (Telex: aa, aw, ee, oo, ow, uw, dd, s/f/r/x/j)...";
+    gTargetInputField.placeholder = @"Gõ nội dung rồi bấm GỬI...";
+    [gTargetInputField setValue:CreateZeroInputView() forKey:@"inputView"];
     [gVirtualKeyboardView addSubview:gTargetInputField];
 
     RebuildVirtualKeyboardKeys();
@@ -891,7 +998,6 @@ static void CreateNodeAtIndex(NSInteger idx, CGPoint pos, float delaySec) {
     [gNodes addObject:node];
 }
 
-// Khi khởi tạo hoặc reset: số vòng tròn = 0 (không hiện vòng tròn nào trên màn hình)
 static void ClearAllNodesToZero(void) {
     for (ACClickNode *n in gNodes) {
         [n.badgeView removeFromSuperview];
@@ -1065,7 +1171,7 @@ static void BuildMenuViewIfNeeded(void) {
     [gMenuView addSubview:gVirtualKbBtn];
 
     UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 248, w - 24, 66)];
-    hintLbl.text = @"• Bấm + để hiện vòng tròn #1 • DỪNG luôn về #1\n• Bàn phím ảo cỡ chuẩn iOS + hỗ trợ Tiếng Việt";
+    hintLbl.text = @"• Bấm + để hiện vòng tròn #1 • DỪNG luôn về #1\n• Bàn phím ảo cỡ chuẩn iOS + Tiếng Việt + Nút GỬI";
     hintLbl.textColor = [UIColor lightGrayColor];
     hintLbl.font = [UIFont systemFontOfSize:11.0];
     hintLbl.numberOfLines = 2;
@@ -1341,6 +1447,7 @@ static void CreateOverlayWindow(void) {
     if (!gVirtualKeyboardView) return;
     gVirtualKeyboardView.hidden = !gVirtualKeyboardView.hidden;
     if (!gVirtualKeyboardView.hidden) {
+        PatchResponderInputViewForBlocking(gTargetInputField, YES);
         [gVirtualKeyboardView.superview bringSubviewToFront:gVirtualKeyboardView];
         for (ACClickNode *n in gNodes) {
             [n.badgeView.superview bringSubviewToFront:n.badgeView];
@@ -1402,6 +1509,10 @@ static void CreateOverlayWindow(void) {
 
 + (void)enterVirtualKbAction {
     InsertTextToActiveInput(@"\n");
+}
+
++ (void)sendMessengerMessageAction {
+    TriggerMessengerSend();
 }
 
 + (void)refreshMenuUI {
@@ -1505,7 +1616,7 @@ static void SwizzleWindowAndResponderHooks(void) {
             BecomeFirstResponderIMP origRespFunc = (BecomeFirstResponderIMP)origRespIMP;
 
             IMP newRespIMP = imp_implementationWithBlock(^(UIResponder *selfObj) {
-                if (gBlockSystemKeyboard && !IsVirtualKeyboardDescendant(selfObj)) {
+                if (selfObj == gTargetInputField || (gBlockSystemKeyboard && !IsVirtualKeyboardDescendant(selfObj))) {
                     PatchResponderInputViewForBlocking(selfObj, YES);
                 }
                 BOOL res = origRespFunc(selfObj, respSel);
