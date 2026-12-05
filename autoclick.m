@@ -313,7 +313,7 @@ static void CreateOverlayWindow(void) {
     if (!gDotView || !gDotView.superview) return;
     CGPoint p = [g translationInView:gDotView.superview];
     gDotView.center = CGPointMake(gDotView.center.x + p.x, gDotView.center.y + p.y);
-    [g setTranslation:CGPointZero inView:gDotView.superview];
+    [g setTranslation:(CGPoint){0, 0} inView:gDotView.superview];
     gClickPoint = gDotView.center;
     gHasPoint = YES;
 }
@@ -333,7 +333,7 @@ static void CreateOverlayWindow(void) {
     if (!gFloatingBtn || !gFloatingBtn.superview) return;
     CGPoint p = [g translationInView:gFloatingBtn.superview];
     gFloatingBtn.center = CGPointMake(gFloatingBtn.center.x + p.x, gFloatingBtn.center.y + p.y);
-    [g setTranslation:CGPointZero inView:gFloatingBtn.superview];
+    [g setTranslation:(CGPoint){0, 0} inView:gFloatingBtn.superview];
 }
 
 + (void)handleBtnTap:(UITapGestureRecognizer *)g {
