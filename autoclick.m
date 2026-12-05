@@ -14,7 +14,7 @@ static const void *kHasSavedInputViewKey = &kHasSavedInputViewKey;
 @interface ACClickNode : NSObject
 @property (nonatomic, assign) NSInteger index;      // 1..20
 @property (nonatomic, assign) CGPoint position;     // vị trí tâm nút trong overlay
-@property (nonatomic, assign) float delaySeconds;   // số giây riêng của nút này
+@property (nonatomic, assign) float delaySeconds;   // số giây riêng của nút này (0.01..10.0)
 @property (nonatomic, strong) UIView *badgeView;    // view nút tròn hiển thị số thứ tự
 @property (nonatomic, strong) UILabel *numLabel;    // số thứ tự trên nút
 @end
@@ -144,7 +144,6 @@ static void PatchResponderInputViewForBlocking(UIResponder *responder, BOOL bloc
         return;
     }
 
-    // Ô nhập riêng của bàn phím ảo luôn chặn bàn phím thật để tránh bật keyboard hệ thống khi chạm gõ
     if (responder == gTargetInputField) {
         UIView *cur = [responder valueForKey:@"inputView"];
         if (!cur || cur.frame.size.height > 1.0) {
@@ -939,7 +938,7 @@ static void ScheduleNextNodeStep(void) {
     }
 
     ACClickNode *node = gNodes[gCurrentStepIndex];
-    float waitSec = MAX(0.05f, node.delaySeconds);
+    float waitSec = MAX(0.01f, node.delaySeconds);
 
     __block dispatch_block_t block = dispatch_block_create(0, ^{
         if (!gIsRunning || gIsPaused || gNodes.count == 0) return;
@@ -1093,28 +1092,28 @@ static void BuildMenuViewIfNeeded(void) {
     [gMenuView addSubview:gDelayValueLabel];
 
     UIButton *subSecBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    subSecBtn.frame = CGRectMake(14, 114, 42, 30);
+    subSecBtn.frame = CGRectMake(14, 114, 46, 30);
     subSecBtn.tag = -1;
-    [subSecBtn setTitle:@"-0.1" forState:UIControlStateNormal];
+    [subSecBtn setTitle:@"-0.01" forState:UIControlStateNormal];
     [subSecBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    subSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    subSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
     subSecBtn.backgroundColor = [UIColor darkGrayColor];
     subSecBtn.layer.cornerRadius = 6.0;
     [subSecBtn addTarget:[AutoClickMultiUI class] action:@selector(stepDelayAction:) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:subSecBtn];
 
-    gDelaySlider = [[UISlider alloc] initWithFrame:CGRectMake(62, 114, w - 124, 30)];
-    gDelaySlider.minimumValue = 0.1f;
+    gDelaySlider = [[UISlider alloc] initWithFrame:CGRectMake(64, 114, w - 128, 30)];
+    gDelaySlider.minimumValue = 0.01f;
     gDelaySlider.maximumValue = 10.0f;
     [gDelaySlider addTarget:[AutoClickMultiUI class] action:@selector(delaySliderChanged:) forControlEvents:UIControlEventValueChanged];
     [gMenuView addSubview:gDelaySlider];
 
     UIButton *addSecBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    addSecBtn.frame = CGRectMake(w - 56, 114, 42, 30);
+    addSecBtn.frame = CGRectMake(w - 60, 114, 46, 30);
     addSecBtn.tag = 1;
-    [addSecBtn setTitle:@"+0.1" forState:UIControlStateNormal];
+    [addSecBtn setTitle:@"+0.01" forState:UIControlStateNormal];
     [addSecBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    addSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    addSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
     addSecBtn.backgroundColor = [UIColor darkGrayColor];
     addSecBtn.layer.cornerRadius = 6.0;
     [addSecBtn addTarget:[AutoClickMultiUI class] action:@selector(stepDelayAction:) forControlEvents:UIControlEventTouchUpInside];
@@ -1171,7 +1170,7 @@ static void BuildMenuViewIfNeeded(void) {
     [gMenuView addSubview:gVirtualKbBtn];
 
     UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 248, w - 24, 66)];
-    hintLbl.text = @"• Bấm + để hiện vòng tròn #1 • DỪNG luôn về #1\n• Bàn phím ảo cỡ chuẩn iOS + Tiếng Việt + Nút GỬI";
+    hintLbl.text = @"• Delay mỗi nút: 0.01s - 10.00s • DỪNG luôn về #1\n• Bàn phím ảo cỡ chuẩn iOS + Tiếng Việt + Nút GỬI";
     hintLbl.textColor = [UIColor lightGrayColor];
     hintLbl.font = [UIFont systemFontOfSize:11.0];
     hintLbl.numberOfLines = 2;
@@ -1333,7 +1332,7 @@ static void CreateOverlayWindow(void) {
     CGPoint pos = CGPointMake(MIN(b.size.width - 40.0, b.size.width * 0.5 + offset),
                               MIN(b.size.height - 80.0, b.size.height * 0.35 + offset));
 
-    float defaultDelay = 1.0f;
+    float defaultDelay = 0.10f;
     if (gSelectedNodeIndex >= 0 && gSelectedNodeIndex < (NSInteger)gNodes.count) {
         defaultDelay = gNodes[gSelectedNodeIndex].delaySeconds;
     }
@@ -1370,18 +1369,18 @@ static void CreateOverlayWindow(void) {
 
 + (void)stepDelayAction:(UIButton *)sender {
     if (gNodes.count == 0 || gSelectedNodeIndex < 0 || gSelectedNodeIndex >= (NSInteger)gNodes.count) return;
-    float delta = (sender.tag > 0) ? 0.1f : -0.1f;
+    float delta = (sender.tag > 0) ? 0.01f : -0.01f;
     float val = gNodes[gSelectedNodeIndex].delaySeconds + delta;
-    val = roundf(val * 10.0f) / 10.0f;
-    val = MIN(10.0f, MAX(0.1f, val));
+    val = roundf(val * 100.0f) / 100.0f;
+    val = MIN(10.0f, MAX(0.01f, val));
     gNodes[gSelectedNodeIndex].delaySeconds = val;
     [self refreshMenuUI];
 }
 
 + (void)delaySliderChanged:(UISlider *)s {
     if (gNodes.count == 0 || gSelectedNodeIndex < 0 || gSelectedNodeIndex >= (NSInteger)gNodes.count) return;
-    float val = roundf(s.value * 10.0f) / 10.0f;
-    val = MIN(10.0f, MAX(0.1f, val));
+    float val = roundf(s.value * 100.0f) / 100.0f;
+    val = MIN(10.0f, MAX(0.01f, val));
     gNodes[gSelectedNodeIndex].delaySeconds = val;
     [self refreshMenuUI];
 }
@@ -1523,7 +1522,7 @@ static void CreateOverlayWindow(void) {
     if (gNodes.count > 0 && gSelectedNodeIndex >= 0 && gSelectedNodeIndex < (NSInteger)gNodes.count) {
         ACClickNode *sel = gNodes[gSelectedNodeIndex];
         gSelectedLabel.text = [NSString stringWithFormat:@"Đang chọn: #%ld", (long)sel.index];
-        gDelayValueLabel.text = [NSString stringWithFormat:@"Giây: %.1fs", sel.delaySeconds];
+        gDelayValueLabel.text = [NSString stringWithFormat:@"Giây: %.2fs", sel.delaySeconds];
         gDelaySlider.value = sel.delaySeconds;
         gDelaySlider.enabled = YES;
     } else {
