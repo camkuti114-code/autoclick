@@ -4,50 +4,77 @@
 #import <dlfcn.h>
 #import <mach/mach_time.h>
 
+static const NSInteger kMaxClickNodes = 20;
+
+// ============================================================================
+// MARK: - Model cho từng nút click (thứ tự, vị trí, số giây riêng)
+// ============================================================================
+@interface ACClickNode : NSObject
+@property (nonatomic, assign) NSInteger index;      // 1..20
+@property (nonatomic, assign) CGPoint position;     // vị trí tâm nút trong overlay
+@property (nonatomic, assign) float delaySeconds;   // số giây riêng của nút này
+@property (nonatomic, strong) UIView *badgeView;    // view nút tròn hiển thị số thứ tự
+@property (nonatomic, strong) UILabel *numLabel;    // số thứ tự trên nút
+@end
+
+@implementation ACClickNode
+@end
+
 // ============================================================================
 // MARK: - Global State
 // ============================================================================
 static BOOL gIsRunning = NO;
-static float gInterval = 1.0f;
-static NSTimer *gTimer = nil;
-static CGPoint gClickPoint = {0, 0};
-static BOOL gHasPoint = NO;
+static BOOL gIsPaused = NO;
+static NSInteger gCurrentStepIndex = 0;
+static NSInteger gSelectedNodeIndex = 0;
+
+static NSMutableArray<ACClickNode *> *gNodes = nil;
+static dispatch_block_t gPendingStepBlock = nil;
 
 static UIWindow *gOverlayWindow = nil;
-static UIView *gDotView = nil;       // dấu tròn (điểm click)
-static UIView *gFloatingBtn = nil;   // nút mở menu
-static UIView *gMenuView = nil;      // menu
-static UILabel *gTimeLabel = nil;
-static UISlider *gSlider = nil;
-static UIButton *gToggleBtn = nil;
+static UIView *gFloatingBtn = nil;
+static UIView *gMenuView = nil;
 
-// ============================================================
-// MARK: - Forward Declarations
-// ============================================================
-@interface AutoClickUI : NSObject
-+ (void)handleDotPan:(UIPanGestureRecognizer *)g;
-+ (void)handleDotTap:(UITapGestureRecognizer *)g;
-+ (void)handleBtnPan:(UIPanGestureRecognizer *)g;
-+ (void)handleBtnTap:(UITapGestureRecognizer *)g;
-+ (void)toggleMenu;
-+ (void)sliderChanged:(UISlider *)s;
-+ (void)toggleClicking;
-+ (void)updateToggleBtnTitle;
+static UILabel *gSelectedLabel = nil;
+static UILabel *gDelayValueLabel = nil;
+static UISlider *gDelaySlider = nil;
+static UILabel *gCountLabel = nil;
+static UIButton *gPlayPauseBtn = nil;
+static UIButton *gStopBtn = nil;
+
+// Forward declarations
+@interface AutoClickMultiUI : NSObject
++ (void)handleFloatingPan:(UIPanGestureRecognizer *)g;
++ (void)handleFloatingTap:(UITapGestureRecognizer *)g;
++ (void)handleMenuPan:(UIPanGestureRecognizer *)g;
++ (void)handleNodePan:(UIPanGestureRecognizer *)g;
++ (void)handleNodeTap:(UITapGestureRecognizer *)g;
++ (void)addNodeAction;
++ (void)removeNodeAction;
++ (void)stepDelayAction:(UIButton *)sender;
++ (void)delaySliderChanged:(UISlider *)s;
++ (void)togglePlayPauseAction;
++ (void)stopAction;
++ (void)resetAllAction;
++ (void)refreshMenuUI;
 @end
 
-// ============================================================
-// MARK: - Overlay Window (Bỏ qua dot khi đang chạy auto-click)
-// ============================================================
-@interface AutoClickOverlayWindow : UIWindow
+// ============================================================================
+// MARK: - Overlay Window (Cho touch xuyên qua khi đang chạy)
+// ============================================================================
+@interface AutoClickMultiOverlayWindow : UIWindow
 @end
 
-@implementation AutoClickOverlayWindow
+@implementation AutoClickMultiOverlayWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (gIsRunning && gDotView) {
-        CGPoint dotPt = [self convertPoint:point toView:gDotView];
-        if ([gDotView pointInside:dotPt withEvent:event]) {
-            // Cho touch đi xuyên qua dot tới app bên dưới khi đang auto-click
-            return nil;
+    if (gIsRunning && !gIsPaused) {
+        for (ACClickNode *node in gNodes) {
+            if (node.badgeView) {
+                CGPoint p = [self convertPoint:point toView:node.badgeView];
+                if ([node.badgeView pointInside:p withEvent:event]) {
+                    return nil;
+                }
+            }
         }
     }
     UIView *hit = [super hitTest:point withEvent:event];
@@ -55,23 +82,19 @@ static UIButton *gToggleBtn = nil;
 }
 @end
 
-// ============================================================
-// MARK: - Helper: Tìm key window (bỏ qua overlay window)
-// ============================================================
+// ============================================================================
+// MARK: - Key Window Helper
+// ============================================================================
 static UIWindow *GetTargetKeyWindow(void) {
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if ([scene isKindOfClass:[UIWindowScene class]]) {
                 UIWindowScene *ws = (UIWindowScene *)scene;
                 for (UIWindow *w in ws.windows) {
-                    if (w != gOverlayWindow && !w.isHidden && w.isKeyWindow) {
-                        return w;
-                    }
+                    if (w != gOverlayWindow && !w.isHidden && w.isKeyWindow) return w;
                 }
                 for (UIWindow *w in ws.windows) {
-                    if (w != gOverlayWindow && !w.isHidden) {
-                        return w;
-                    }
+                    if (w != gOverlayWindow && !w.isHidden) return w;
                 }
             }
         }
@@ -87,9 +110,9 @@ static UIWindow *GetTargetKeyWindow(void) {
     return nil;
 }
 
-// ============================================================
-// MARK: - Simulate Touch via IOHIDEvent (Best-effort)
-// ============================================================
+// ============================================================================
+// MARK: - Touch Simulation (IOHIDEvent + UIControl fallback)
+// ============================================================================
 typedef void *(*IOHIDCreateDigitizerFunc)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
                                            double, double, double, double, double,
                                            uint32_t, uint32_t, uint32_t);
@@ -146,13 +169,10 @@ static BOOL TrySimulateIOHIDTap(CGPoint point) {
     }
 
     gAppendEvent(digitizer, finger);
-
-    // Touch down
-    gSetInt(finger, 3 /* kIOHIDDigitizerEventTouch */, 1);
-    gSetInt(finger, 4 /* kIOHIDDigitizerEventIdentity */, 1);
+    gSetInt(finger, 3, 1);
+    gSetInt(finger, 4, 1);
     gDispatchEvent(gHIDClient, digitizer);
 
-    // Touch up sau 25ms trên background queue để không block main thread
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.025 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         gSetInt(finger, 3, 0);
@@ -168,10 +188,7 @@ static void TapAtPoint(CGPoint point) {
     UIWindow *window = GetTargetKeyWindow();
     if (!window) return;
 
-    BOOL sentIOHID = TrySimulateIOHIDTap(point);
-
-    // Fallback cho các control UIKit chuẩn (UIButton, UISwitch, v.v.) nếu IOHID bị chặn
-    if (!sentIOHID) {
+    if (!TrySimulateIOHIDTap(point)) {
         CGPoint ptInWindow = [window convertPoint:point fromView:nil];
         UIView *hit = [window hitTest:ptInWindow withEvent:nil];
         while (hit && ![hit isKindOfClass:[UIControl class]]) {
@@ -185,57 +202,295 @@ static void TapAtPoint(CGPoint point) {
     }
 }
 
-// ============================================================
-// MARK: - Timer Control
-// ============================================================
-static void StopClicking(void) {
-    gIsRunning = NO;
-    if (gTimer) {
-        [gTimer invalidate];
-        gTimer = nil;
+// ============================================================================
+// MARK: - Node Management & Sequential Runner
+// ============================================================================
+static void CancelPendingStep(void) {
+    if (gPendingStepBlock) {
+        dispatch_block_cancel(gPendingStepBlock);
+        gPendingStepBlock = nil;
     }
-    [AutoClickUI updateToggleBtnTitle];
 }
 
-static void StartClicking(void) {
-    if (gIsRunning) return;
-    if (!gHasPoint) {
-        if (gDotView) {
-            gClickPoint = gDotView.center;
-            gHasPoint = YES;
+static void UpdateNodeVisuals(void) {
+    for (NSInteger i = 0; i < (NSInteger)gNodes.count; i++) {
+        ACClickNode *node = gNodes[i];
+        node.index = i + 1;
+        node.numLabel.text = [NSString stringWithFormat:@"%ld", (long)node.index];
+        node.badgeView.center = node.position;
+
+        BOOL isSelected = (i == gSelectedNodeIndex);
+        BOOL isActiveStep = (gIsRunning && !gIsPaused && i == gCurrentStepIndex);
+
+        if (isActiveStep) {
+            node.badgeView.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+            node.badgeView.layer.borderColor = [UIColor whiteColor].CGColor;
+            node.badgeView.layer.borderWidth = 2.5;
+        } else if (isSelected) {
+            node.badgeView.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.85];
+            node.badgeView.layer.borderColor = [UIColor yellowColor].CGColor;
+            node.badgeView.layer.borderWidth = 2.5;
         } else {
-            return;
+            node.badgeView.backgroundColor = [[UIColor cyanColor] colorWithAlphaComponent:0.45];
+            node.badgeView.layer.borderColor = [UIColor cyanColor].CGColor;
+            node.badgeView.layer.borderWidth = 1.5;
         }
     }
-
-    gIsRunning = YES;
-    [AutoClickUI updateToggleBtnTitle];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gTimer) {
-            [gTimer invalidate];
-            gTimer = nil;
-        }
-        gTimer = [NSTimer scheduledTimerWithTimeInterval:gInterval
-                                                  repeats:YES
-                                                    block:^(NSTimer * _Nonnull timer) {
-            if (!gIsRunning) return;
-            TapAtPoint(gClickPoint);
-        }];
-    });
 }
 
-// ============================================================
-// MARK: - UI Setup
-// ============================================================
+static void ScheduleNextNodeStep(void) {
+    CancelPendingStep();
+    if (!gIsRunning || gIsPaused || gNodes.count == 0) return;
+
+    if (gCurrentStepIndex >= (NSInteger)gNodes.count) {
+        gCurrentStepIndex = 0;
+    }
+
+    ACClickNode *node = gNodes[gCurrentStepIndex];
+    float waitSec = MAX(0.05f, node.delaySeconds);
+
+    __block dispatch_block_t block = dispatch_block_create(0, ^{
+        if (!gIsRunning || gIsPaused || gNodes.count == 0) return;
+
+        NSInteger idx = gCurrentStepIndex % (NSInteger)gNodes.count;
+        ACClickNode *current = gNodes[idx];
+        UpdateNodeVisuals();
+        TapAtPoint(current.position);
+
+        gCurrentStepIndex = (idx + 1) % (NSInteger)gNodes.count;
+        ScheduleNextNodeStep();
+    });
+
+    gPendingStepBlock = block;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitSec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), block);
+}
+
+static void CreateNodeAtIndex(NSInteger idx, CGPoint pos, float delaySec) {
+    if (!gOverlayWindow || !gOverlayWindow.rootViewController) return;
+    if ((NSInteger)gNodes.count >= kMaxClickNodes) return;
+
+    UIView *root = gOverlayWindow.rootViewController.view;
+    CGFloat size = 38.0;
+
+    ACClickNode *node = [[ACClickNode alloc] init];
+    node.index = idx + 1;
+    node.position = pos;
+    node.delaySeconds = delaySec;
+
+    UIView *badge = [[UIView alloc] initWithFrame:CGRectMake(pos.x - size * 0.5,
+                                                             pos.y - size * 0.5,
+                                                             size, size)];
+    badge.layer.cornerRadius = size * 0.5;
+    badge.userInteractionEnabled = YES;
+
+    UILabel *lbl = [[UILabel alloc] initWithFrame:badge.bounds];
+    lbl.text = [NSString stringWithFormat:@"%ld", (long)node.index];
+    lbl.textColor = [UIColor whiteColor];
+    lbl.font = [UIFont boldSystemFontOfSize:14.0];
+    lbl.textAlignment = NSTextAlignmentCenter;
+    [badge addSubview:lbl];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[AutoClickMultiUI class]
+                                                                          action:@selector(handleNodePan:)];
+    [badge addGestureRecognizer:pan];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[AutoClickMultiUI class]
+                                                                          action:@selector(handleNodeTap:)];
+    [badge addGestureRecognizer:tap];
+
+    [root addSubview:badge];
+    node.badgeView = badge;
+    node.numLabel = lbl;
+
+    [gNodes addObject:node];
+}
+
+static void SetupDefaultNodes(void) {
+    for (ACClickNode *n in gNodes) {
+        [n.badgeView removeFromSuperview];
+    }
+    [gNodes removeAllObjects];
+
+    CGRect b = [UIScreen mainScreen].bounds;
+    CGPoint center = CGPointMake(b.size.width * 0.5, b.size.height * 0.5);
+    CreateNodeAtIndex(0, center, 1.0f);
+
+    gSelectedNodeIndex = 0;
+    gCurrentStepIndex = 0;
+    UpdateNodeVisuals();
+}
+
+// ============================================================================
+// MARK: - Overlay & Menu UI
+// ============================================================================
+static void BuildMenuViewIfNeeded(void) {
+    if (gMenuView || !gOverlayWindow || !gOverlayWindow.rootViewController) return;
+    UIView *root = gOverlayWindow.rootViewController.view;
+
+    CGRect b = root.bounds;
+    CGFloat w = MIN(310.0, b.size.width - 20.0);
+    CGFloat h = 250.0;
+    CGFloat x = (b.size.width - w) * 0.5;
+    CGFloat y = 90.0;
+
+    gMenuView = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
+    gMenuView.backgroundColor = [[UIColor colorWithWhite:0.12 alpha:0.96] colorWithAlphaComponent:0.96];
+    gMenuView.layer.cornerRadius = 14.0;
+    gMenuView.layer.borderWidth = 1.5;
+    gMenuView.layer.borderColor = [UIColor cyanColor].CGColor;
+    gMenuView.hidden = YES;
+    [root addSubview:gMenuView];
+
+    // Thanh kéo menu (header)
+    UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 34.0)];
+    dragBar.backgroundColor = [[UIColor darkGrayColor] colorWithAlphaComponent:0.8];
+    dragBar.layer.cornerRadius = 14.0;
+    dragBar.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    dragBar.userInteractionEnabled = YES;
+    [gMenuView addSubview:dragBar];
+
+    UIPanGestureRecognizer *menuPan = [[UIPanGestureRecognizer alloc] initWithTarget:[AutoClickMultiUI class]
+                                                                            action:@selector(handleMenuPan:)];
+    [dragBar addGestureRecognizer:menuPan];
+
+    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 6, w - 60, 22)];
+    titleLbl.text = @"AutoClick Menu (Kéo để dời)";
+    titleLbl.textColor = [UIColor cyanColor];
+    titleLbl.font = [UIFont boldSystemFontOfSize:13.0];
+    [dragBar addSubview:titleLbl];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.frame = CGRectMake(w - 38, 4, 30, 26);
+    [closeBtn setTitle:@"✕" forState:UIControlStateNormal];
+    [closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+    [closeBtn addTarget:[AutoClickMultiUI class] action:@selector(handleFloatingTap:) forControlEvents:UIControlEventTouchUpInside];
+    [dragBar addSubview:closeBtn];
+
+    // Hàng 1: Thêm / Bớt nút (+ / -) & Số lượng
+    UIButton *minusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    minusBtn.frame = CGRectMake(14, 44, 54, 34);
+    [minusBtn setTitle:@"-" forState:UIControlStateNormal];
+    [minusBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    minusBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20.0];
+    minusBtn.backgroundColor = [UIColor systemRedColor];
+    minusBtn.layer.cornerRadius = 8.0;
+    [minusBtn addTarget:[AutoClickMultiUI class] action:@selector(removeNodeAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:minusBtn];
+
+    gCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(74, 46, w - 148, 30)];
+    gCountLabel.textColor = [UIColor whiteColor];
+    gCountLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    gCountLabel.textAlignment = NSTextAlignmentCenter;
+    [gMenuView addSubview:gCountLabel];
+
+    UIButton *plusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    plusBtn.frame = CGRectMake(w - 68, 44, 54, 34);
+    [plusBtn setTitle:@"+" forState:UIControlStateNormal];
+    [plusBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    plusBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20.0];
+    plusBtn.backgroundColor = [UIColor systemBlueColor];
+    plusBtn.layer.cornerRadius = 8.0;
+    [plusBtn addTarget:[AutoClickMultiUI class] action:@selector(addNodeAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:plusBtn];
+
+    // Hàng 2: Nút đang chọn & số giây riêng
+    gSelectedLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 86, 125, 22)];
+    gSelectedLabel.textColor = [UIColor orangeColor];
+    gSelectedLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    [gMenuView addSubview:gSelectedLabel];
+
+    gDelayValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(140, 86, w - 154, 22)];
+    gDelayValueLabel.textColor = [UIColor whiteColor];
+    gDelayValueLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    gDelayValueLabel.textAlignment = NSTextAlignmentRight;
+    [gMenuView addSubview:gDelayValueLabel];
+
+    // Hàng 3: -0.1s | Slider | +0.1s
+    UIButton *subSecBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    subSecBtn.frame = CGRectMake(14, 114, 42, 30);
+    subSecBtn.tag = -1;
+    [subSecBtn setTitle:@"-0.1" forState:UIControlStateNormal];
+    [subSecBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    subSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    subSecBtn.backgroundColor = [UIColor darkGrayColor];
+    subSecBtn.layer.cornerRadius = 6.0;
+    [subSecBtn addTarget:[AutoClickMultiUI class] action:@selector(stepDelayAction:) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:subSecBtn];
+
+    gDelaySlider = [[UISlider alloc] initWithFrame:CGRectMake(62, 114, w - 124, 30)];
+    gDelaySlider.minimumValue = 0.1f;
+    gDelaySlider.maximumValue = 10.0f;
+    [gDelaySlider addTarget:[AutoClickMultiUI class] action:@selector(delaySliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [gMenuView addSubview:gDelaySlider];
+
+    UIButton *addSecBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    addSecBtn.frame = CGRectMake(w - 56, 114, 42, 30);
+    addSecBtn.tag = 1;
+    [addSecBtn setTitle:@"+0.1" forState:UIControlStateNormal];
+    [addSecBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    addSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    addSecBtn.backgroundColor = [UIColor darkGrayColor];
+    addSecBtn.layer.cornerRadius = 6.0;
+    [addSecBtn addTarget:[AutoClickMultiUI class] action:@selector(stepDelayAction:) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:addSecBtn];
+
+    // Hàng 4: Ngưng / Tiếp tục + Dừng + Reset
+    CGFloat gap = 8.0;
+    CGFloat btnW = (w - 28.0 - gap * 2.0) / 3.0;
+    CGFloat rowY = 160.0;
+    CGFloat rowH = 42.0;
+
+    gPlayPauseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gPlayPauseBtn.frame = CGRectMake(14, rowY, btnW, rowH);
+    [gPlayPauseBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    gPlayPauseBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    gPlayPauseBtn.layer.cornerRadius = 8.0;
+    [gPlayPauseBtn addTarget:[AutoClickMultiUI class] action:@selector(togglePlayPauseAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:gPlayPauseBtn];
+
+    gStopBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gStopBtn.frame = CGRectMake(14 + btnW + gap, rowY, btnW, rowH);
+    [gStopBtn setTitle:@"DỪNG" forState:UIControlStateNormal];
+    [gStopBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    gStopBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    gStopBtn.backgroundColor = [UIColor systemRedColor];
+    gStopBtn.layer.cornerRadius = 8.0;
+    [gStopBtn addTarget:[AutoClickMultiUI class] action:@selector(stopAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:gStopBtn];
+
+    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    resetBtn.frame = CGRectMake(14 + (btnW + gap) * 2.0, rowY, btnW, rowH);
+    [resetBtn setTitle:@"RESET" forState:UIControlStateNormal];
+    [resetBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    resetBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    resetBtn.backgroundColor = [UIColor systemIndigoColor];
+    resetBtn.layer.cornerRadius = 8.0;
+    [resetBtn addTarget:[AutoClickMultiUI class] action:@selector(resetAllAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:resetBtn];
+
+    UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 210, w - 24, 30)];
+    hintLbl.text = @"Chạm số nút để chọn chỉnh giây • Kéo số nút để dời";
+    hintLbl.textColor = [UIColor lightGrayColor];
+    hintLbl.font = [UIFont systemFontOfSize:11.0];
+    hintLbl.textAlignment = NSTextAlignmentCenter;
+    [gMenuView addSubview:hintLbl];
+
+    [AutoClickMultiUI refreshMenuUI];
+}
+
 static void CreateOverlayWindow(void) {
     if (gOverlayWindow) return;
-
     UIWindow *keyWindow = GetTargetKeyWindow();
     if (!keyWindow) return;
 
+    if (!gNodes) {
+        gNodes = [NSMutableArray array];
+    }
+
     CGRect bounds = [UIScreen mainScreen].bounds;
-    gOverlayWindow = [[AutoClickOverlayWindow alloc] initWithFrame:bounds];
+    gOverlayWindow = [[AutoClickMultiOverlayWindow alloc] initWithFrame:bounds];
     if (@available(iOS 13.0, *)) {
         if (keyWindow.windowScene) {
             gOverlayWindow.windowScene = keyWindow.windowScene;
@@ -252,189 +507,219 @@ static void CreateOverlayWindow(void) {
 
     UIView *root = vc.view;
 
-    // --- Dot (điểm click) ---
-    CGFloat dotSize = 40.0;
-    CGFloat initX = bounds.size.width * 0.5;
-    CGFloat initY = bounds.size.height * 0.5;
-
-    gDotView = [[UIView alloc] initWithFrame:CGRectMake(initX - dotSize * 0.5,
-                                                      initY - dotSize * 0.5,
-                                                      dotSize, dotSize)];
-    gDotView.backgroundColor = [[UIColor cyanColor] colorWithAlphaComponent:0.35];
-    gDotView.layer.cornerRadius = dotSize * 0.5;
-    gDotView.layer.borderWidth = 2.0;
-    gDotView.layer.borderColor = [UIColor cyanColor].CGColor;
-    gDotView.userInteractionEnabled = YES;
-    [root addSubview:gDotView];
-
-    gClickPoint = gDotView.center;
-    gHasPoint = YES;
-
-    UIPanGestureRecognizer *panDot = [[UIPanGestureRecognizer alloc] initWithTarget:[AutoClickUI class]
-                                                                             action:@selector(handleDotPan:)];
-    [gDotView addGestureRecognizer:panDot];
-
-    UITapGestureRecognizer *tapDot = [[UITapGestureRecognizer alloc] initWithTarget:[AutoClickUI class]
-                                                                            action:@selector(handleDotTap:)];
-    [gDotView addGestureRecognizer:tapDot];
-
-    // --- Floating Button ---
-    CGFloat btnSize = 50.0;
-    gFloatingBtn = [[UIView alloc] initWithFrame:CGRectMake(bounds.size.width - btnSize - 12.0,
-                                                          120.0,
-                                                          btnSize, btnSize)];
-    gFloatingBtn.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.88];
-    gFloatingBtn.layer.cornerRadius = btnSize * 0.5;
+    // Floating button mở/đóng menu
+    CGFloat fSize = 50.0;
+    gFloatingBtn = [[UIView alloc] initWithFrame:CGRectMake(bounds.size.width - fSize - 12.0,
+                                                            120.0, fSize, fSize)];
+    gFloatingBtn.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.9];
+    gFloatingBtn.layer.cornerRadius = fSize * 0.5;
     gFloatingBtn.userInteractionEnabled = YES;
     [root addSubview:gFloatingBtn];
 
-    UILabel *btnLabel = [[UILabel alloc] initWithFrame:gFloatingBtn.bounds];
-    btnLabel.text = @"AC";
-    btnLabel.textColor = [UIColor whiteColor];
-    btnLabel.font = [UIFont boldSystemFontOfSize:16.0];
-    btnLabel.textAlignment = NSTextAlignmentCenter;
-    [gFloatingBtn addSubview:btnLabel];
+    UILabel *fLbl = [[UILabel alloc] initWithFrame:gFloatingBtn.bounds];
+    fLbl.text = @"AC";
+    fLbl.textColor = [UIColor whiteColor];
+    fLbl.font = [UIFont boldSystemFontOfSize:16.0];
+    fLbl.textAlignment = NSTextAlignmentCenter;
+    [gFloatingBtn addSubview:fLbl];
 
-    UIPanGestureRecognizer *panBtn = [[UIPanGestureRecognizer alloc] initWithTarget:[AutoClickUI class]
-                                                                             action:@selector(handleBtnPan:)];
-    [gFloatingBtn addGestureRecognizer:panBtn];
+    UIPanGestureRecognizer *fPan = [[UIPanGestureRecognizer alloc] initWithTarget:[AutoClickMultiUI class]
+                                                                          action:@selector(handleFloatingPan:)];
+    [gFloatingBtn addGestureRecognizer:fPan];
 
-    UITapGestureRecognizer *tapBtn = [[UITapGestureRecognizer alloc] initWithTarget:[AutoClickUI class]
-                                                                            action:@selector(handleBtnTap:)];
-    [gFloatingBtn addGestureRecognizer:tapBtn];
+    UITapGestureRecognizer *fTap = [[UITapGestureRecognizer alloc] initWithTarget:[AutoClickMultiUI class]
+                                                                          action:@selector(handleFloatingTap:)];
+    [gFloatingBtn addGestureRecognizer:fTap];
+
+    SetupDefaultNodes();
+    BuildMenuViewIfNeeded();
 }
 
-// ============================================================
-// MARK: - AutoClickUI Implementation
-// ============================================================
-@implementation AutoClickUI
+// ============================================================================
+// MARK: - AutoClickMultiUI Implementation
+// ============================================================================
+@implementation AutoClickMultiUI
 
-+ (void)handleDotPan:(UIPanGestureRecognizer *)g {
-    if (!gDotView || !gDotView.superview) return;
-    CGPoint p = [g translationInView:gDotView.superview];
-    gDotView.center = CGPointMake(gDotView.center.x + p.x, gDotView.center.y + p.y);
-    [g setTranslation:(CGPoint){0, 0} inView:gDotView.superview];
-    gClickPoint = gDotView.center;
-    gHasPoint = YES;
-}
-
-+ (void)handleDotTap:(UITapGestureRecognizer *)g {
-    if (!gDotView) return;
-    if (gIsRunning) {
-        StopClicking();
-    } else {
-        gClickPoint = gDotView.center;
-        gHasPoint = YES;
-        StartClicking();
-    }
-}
-
-+ (void)handleBtnPan:(UIPanGestureRecognizer *)g {
++ (void)handleFloatingPan:(UIPanGestureRecognizer *)g {
     if (!gFloatingBtn || !gFloatingBtn.superview) return;
     CGPoint p = [g translationInView:gFloatingBtn.superview];
     gFloatingBtn.center = CGPointMake(gFloatingBtn.center.x + p.x, gFloatingBtn.center.y + p.y);
     [g setTranslation:(CGPoint){0, 0} inView:gFloatingBtn.superview];
 }
 
-+ (void)handleBtnTap:(UITapGestureRecognizer *)g {
-    [self toggleMenu];
++ (void)handleFloatingTap:(UITapGestureRecognizer *)g {
+    BuildMenuViewIfNeeded();
+    if (!gMenuView) return;
+    gMenuView.hidden = !gMenuView.hidden;
+    if (!gMenuView.hidden) {
+        [gMenuView.superview bringSubviewToFront:gMenuView];
+        [self refreshMenuUI];
+    }
 }
 
-+ (void)toggleMenu {
-    if (gMenuView) {
-        [gMenuView removeFromSuperview];
-        gMenuView = nil;
-        gTimeLabel = nil;
-        gSlider = nil;
-        gToggleBtn = nil;
++ (void)handleMenuPan:(UIPanGestureRecognizer *)g {
+    if (!gMenuView || !gMenuView.superview) return;
+    CGPoint p = [g translationInView:gMenuView.superview];
+    gMenuView.center = CGPointMake(gMenuView.center.x + p.x, gMenuView.center.y + p.y);
+    [g setTranslation:(CGPoint){0, 0} inView:gMenuView.superview];
+}
+
++ (void)handleNodePan:(UIPanGestureRecognizer *)g {
+    if (!g.view || !g.view.superview) return;
+    NSInteger foundIdx = NSNotFound;
+    for (NSInteger i = 0; i < (NSInteger)gNodes.count; i++) {
+        if (gNodes[i].badgeView == g.view) {
+            foundIdx = i;
+            break;
+        }
+    }
+    if (foundIdx == NSNotFound) return;
+
+    gSelectedNodeIndex = foundIdx;
+    CGPoint p = [g translationInView:g.view.superview];
+    CGPoint newCenter = CGPointMake(g.view.center.x + p.x, g.view.center.y + p.y);
+    g.view.center = newCenter;
+    gNodes[foundIdx].position = newCenter;
+    [g setTranslation:(CGPoint){0, 0} inView:g.view.superview];
+
+    UpdateNodeVisuals();
+    [self refreshMenuUI];
+}
+
++ (void)handleNodeTap:(UITapGestureRecognizer *)g {
+    if (!g.view) return;
+    for (NSInteger i = 0; i < (NSInteger)gNodes.count; i++) {
+        if (gNodes[i].badgeView == g.view) {
+            gSelectedNodeIndex = i;
+            UpdateNodeVisuals();
+            [self refreshMenuUI];
+            break;
+        }
+    }
+}
+
++ (void)addNodeAction {
+    if ((NSInteger)gNodes.count >= kMaxClickNodes) return;
+    CGRect b = [UIScreen mainScreen].bounds;
+    NSInteger newIdx = (NSInteger)gNodes.count;
+    CGFloat offset = (newIdx % 6) * 24.0;
+    CGPoint pos = CGPointMake(MIN(b.size.width - 40.0, b.size.width * 0.5 + offset),
+                              MIN(b.size.height - 80.0, b.size.height * 0.5 + offset));
+
+    float defaultDelay = 1.0f;
+    if (gSelectedNodeIndex >= 0 && gSelectedNodeIndex < (NSInteger)gNodes.count) {
+        defaultDelay = gNodes[gSelectedNodeIndex].delaySeconds;
+    }
+
+    CreateNodeAtIndex(newIdx, pos, defaultDelay);
+    gSelectedNodeIndex = newIdx;
+    UpdateNodeVisuals();
+    [self refreshMenuUI];
+}
+
++ (void)removeNodeAction {
+    if (gNodes.count <= 1) return;
+    ACClickNode *last = [gNodes lastObject];
+    [last.badgeView removeFromSuperview];
+    [gNodes removeLastObject];
+
+    if (gSelectedNodeIndex >= (NSInteger)gNodes.count) {
+        gSelectedNodeIndex = (NSInteger)gNodes.count - 1;
+    }
+    if (gCurrentStepIndex >= (NSInteger)gNodes.count) {
+        gCurrentStepIndex = 0;
+    }
+    UpdateNodeVisuals();
+    [self refreshMenuUI];
+}
+
++ (void)stepDelayAction:(UIButton *)sender {
+    if (gNodes.count == 0 || gSelectedNodeIndex < 0 || gSelectedNodeIndex >= (NSInteger)gNodes.count) return;
+    float delta = (sender.tag > 0) ? 0.1f : -0.1f;
+    float val = gNodes[gSelectedNodeIndex].delaySeconds + delta;
+    val = roundf(val * 10.0f) / 10.0f;
+    val = MIN(10.0f, MAX(0.1f, val));
+    gNodes[gSelectedNodeIndex].delaySeconds = val;
+    [self refreshMenuUI];
+}
+
++ (void)delaySliderChanged:(UISlider *)s {
+    if (gNodes.count == 0 || gSelectedNodeIndex < 0 || gSelectedNodeIndex >= (NSInteger)gNodes.count) return;
+    float val = roundf(s.value * 10.0f) / 10.0f;
+    val = MIN(10.0f, MAX(0.1f, val));
+    gNodes[gSelectedNodeIndex].delaySeconds = val;
+    [self refreshMenuUI];
+}
+
++ (void)togglePlayPauseAction {
+    if (gNodes.count == 0) return;
+
+    if (!gIsRunning) {
+        gIsRunning = YES;
+        gIsPaused = NO;
+        gCurrentStepIndex = 0;
+        UpdateNodeVisuals();
+        [self refreshMenuUI];
+        ScheduleNextNodeStep();
         return;
     }
 
-    if (!gOverlayWindow || !gOverlayWindow.rootViewController) return;
-    UIView *root = gOverlayWindow.rootViewController.view;
-
-    CGFloat w = 260.0, h = 180.0;
-    CGRect btnFrame = gFloatingBtn.frame;
-    CGFloat x = btnFrame.origin.x - w + btnFrame.size.width;
-    if (x < 10.0) x = 10.0;
-    if (x + w > root.bounds.size.width - 10.0) x = root.bounds.size.width - w - 10.0;
-
-    CGFloat y = btnFrame.origin.y + btnFrame.size.height + 10.0;
-    if (y + h > root.bounds.size.height - 10.0) y = btnFrame.origin.y - h - 10.0;
-    if (y < 20.0) y = 20.0;
-
-    gMenuView = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
-    gMenuView.backgroundColor = [[UIColor darkGrayColor] colorWithAlphaComponent:0.95];
-    gMenuView.layer.cornerRadius = 12.0;
-    gMenuView.layer.borderWidth = 1.0;
-    gMenuView.layer.borderColor = [UIColor cyanColor].CGColor;
-    [root addSubview:gMenuView];
-
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(10.0, 8.0, w - 20.0, 22.0)];
-    title.text = @"Auto Click Menu";
-    title.textColor = [UIColor cyanColor];
-    title.font = [UIFont boldSystemFontOfSize:15.0];
-    title.textAlignment = NSTextAlignmentCenter;
-    [gMenuView addSubview:title];
-
-    gTimeLabel = [[UILabel alloc] initWithFrame:CGRectMake(10.0, 36.0, w - 20.0, 22.0)];
-    gTimeLabel.text = [NSString stringWithFormat:@"Khoảng cách: %.1fs", gInterval];
-    gTimeLabel.textColor = [UIColor whiteColor];
-    gTimeLabel.font = [UIFont systemFontOfSize:14.0];
-    gTimeLabel.textAlignment = NSTextAlignmentCenter;
-    [gMenuView addSubview:gTimeLabel];
-
-    gSlider = [[UISlider alloc] initWithFrame:CGRectMake(15.0, 64.0, w - 30.0, 30.0)];
-    gSlider.minimumValue = 0.1f;
-    gSlider.maximumValue = 10.0f;
-    gSlider.value = gInterval;
-    [gSlider addTarget:[AutoClickUI class] action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
-    [gMenuView addSubview:gSlider];
-
-    gToggleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gToggleBtn.frame = CGRectMake(20.0, 108.0, w - 40.0, 44.0);
-    gToggleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
-    gToggleBtn.layer.cornerRadius = 8.0;
-    [gToggleBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [gToggleBtn addTarget:[AutoClickUI class] action:@selector(toggleClicking) forControlEvents:UIControlEventTouchUpInside];
-    [gMenuView addSubview:gToggleBtn];
-
-    [self updateToggleBtnTitle];
-}
-
-+ (void)sliderChanged:(UISlider *)s {
-    gInterval = s.value;
-    gTimeLabel.text = [NSString stringWithFormat:@"Khoảng cách: %.1fs", gInterval];
-    if (gIsRunning) {
-        StopClicking();
-        StartClicking();
-    }
-}
-
-+ (void)toggleClicking {
-    if (gIsRunning) {
-        StopClicking();
+    // Đang chạy -> chuyển giữa Ngưng (Pause) và Tiếp tục (Resume)
+    gIsPaused = !gIsPaused;
+    if (gIsPaused) {
+        CancelPendingStep();
     } else {
-        if (gDotView) {
-            gClickPoint = gDotView.center;
-            gHasPoint = YES;
-        }
-        StartClicking();
+        ScheduleNextNodeStep();
     }
+    UpdateNodeVisuals();
+    [self refreshMenuUI];
 }
 
-+ (void)updateToggleBtnTitle {
-    if (!gToggleBtn) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gToggleBtn) return;
-        if (gIsRunning) {
-            [gToggleBtn setTitle:@"STOP" forState:UIControlStateNormal];
-            gToggleBtn.backgroundColor = [UIColor systemRedColor];
-        } else {
-            [gToggleBtn setTitle:@"START" forState:UIControlStateNormal];
-            gToggleBtn.backgroundColor = [UIColor systemGreenColor];
-        }
-    });
++ (void)stopAction {
+    gIsRunning = NO;
+    gIsPaused = NO;
+    gCurrentStepIndex = 0;
+    CancelPendingStep();
+    UpdateNodeVisuals();
+    [self refreshMenuUI];
+}
+
++ (void)resetAllAction {
+    gIsRunning = NO;
+    gIsPaused = NO;
+    gCurrentStepIndex = 0;
+    CancelPendingStep();
+    SetupDefaultNodes();
+    [self refreshMenuUI];
+}
+
++ (void)refreshMenuUI {
+    if (!gMenuView) return;
+    gCountLabel.text = [NSString stringWithFormat:@"Nút: %lu / %ld",
+                        (unsigned long)gNodes.count, (long)kMaxClickNodes];
+
+    if (gNodes.count > 0 && gSelectedNodeIndex >= 0 && gSelectedNodeIndex < (NSInteger)gNodes.count) {
+        ACClickNode *sel = gNodes[gSelectedNodeIndex];
+        gSelectedLabel.text = [NSString stringWithFormat:@"Đang chọn: #%ld", (long)sel.index];
+        gDelayValueLabel.text = [NSString stringWithFormat:@"Giây: %.1fs", sel.delaySeconds];
+        gDelaySlider.value = sel.delaySeconds;
+        gDelaySlider.enabled = YES;
+    } else {
+        gSelectedLabel.text = @"Chưa có nút";
+        gDelayValueLabel.text = @"Giây: --";
+        gDelaySlider.enabled = NO;
+    }
+
+    if (!gIsRunning) {
+        [gPlayPauseBtn setTitle:@"CHẠY" forState:UIControlStateNormal];
+        gPlayPauseBtn.backgroundColor = [UIColor systemGreenColor];
+    } else if (gIsPaused) {
+        [gPlayPauseBtn setTitle:@"TIẾP TỤC" forState:UIControlStateNormal];
+        gPlayPauseBtn.backgroundColor = [UIColor systemGreenColor];
+    } else {
+        [gPlayPauseBtn setTitle:@"NGƯNG" forState:UIControlStateNormal];
+        gPlayPauseBtn.backgroundColor = [UIColor systemOrangeColor];
+    }
 }
 
 @end
@@ -472,7 +757,7 @@ static void SwizzleWindowMakeKeyAndVisible(void) {
 // MARK: - Constructor Entry Point
 // ============================================================
 __attribute__((constructor))
-static void AutoClickDylibInit(void) {
+static void AutoClickMultiDylibInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         SwizzleWindowMakeKeyAndVisible();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
