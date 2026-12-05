@@ -2,23 +2,24 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 
 // ==========================================
 // 1. Cấu hình & Lưu trữ (NSUserDefaults)
 // ==========================================
-static NSString * const kZHEnabledKey    = @"ZH_enabled";
-static NSString * const kZHHeartCountKey = @"ZH_heartCount";
+static NSString * const kZHEnabledKey      = @"ZH_enabled";
+static NSString * const kZHHeartCountKey   = @"ZH_heartCount";
 
-static UIWindow *zh_menuWindow = nil;
-static __weak UIButton *zh_floatingButton = nil;
+static UIView *zh_menuCardView = nil;
+static UIButton *zh_floatingBtn = nil;
+static UITextField *zh_liveCountField = nil;
+static UILabel *zh_liveInfoLabel = nil;
 
-static NSInteger zh_getHeartCount(void) {
+static NSInteger zh_getHeartPerTap(void) {
     NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:kZHHeartCountKey];
-    return v > 0 ? v : 1000;
+    return v > 0 ? v : 100; // Mặc định 1 nhấp = 100 tim
 }
 
-static void zh_setHeartCount(NSInteger count) {
+static void zh_setHeartPerTap(NSInteger count) {
     if (count < 1) count = 1;
     if (count > 100000) count = 100000;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -40,148 +41,251 @@ static void zh_setEnabled(BOOL enabled) {
 }
 
 // ==========================================
-// 2. Giao diện Menu Chỉnh Số Tim
+// 2. Lấy Window Hoạt Động Tốt Nhất
 // ==========================================
-@interface ZHMenuViewController : UIViewController <UITextFieldDelegate>
-@property (nonatomic, strong) UITextField *countField;
-@property (nonatomic, strong) UISwitch *enableSwitch;
-@property (nonatomic, strong) UILabel *statusLabel;
+static UIWindow *zh_activeWindow(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (scene.activationState == UISceneActivationStateForegroundActive &&
+            [scene isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) {
+                if (w.isKeyWindow && !w.hidden && w.bounds.size.width > 0) {
+                    return w;
+                }
+            }
+            for (UIWindow *w in ws.windows) {
+                if (!w.hidden && w.bounds.size.width > 0) {
+                    return w;
+                }
+            }
+        }
+    }
+
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (!w.hidden && w.bounds.size.width > 0) {
+            return w;
+        }
+    }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [UIApplication sharedApplication].keyWindow;
+#pragma clang diagnostic pop
+}
+
+// ==========================================
+// 3. Handler Cho Nút Nổi & Menu Kéo Thả Được
+// ==========================================
+@interface ZHMenuController : NSObject <UITextFieldDelegate>
++ (instancetype)shared;
+- (void)toggleMenu;
+- (void)closeMenu;
+- (void)saveCount;
+- (void)switchToggled:(UISwitch *)sender;
+- (void)presetClicked:(UIButton *)sender;
+- (void)handleDragButton:(UIPanGestureRecognizer *)pan;
+- (void)handleDragMenu:(UIPanGestureRecognizer *)pan;
 @end
 
-@implementation ZHMenuViewController
+@implementation ZHMenuController
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.95];
++ (instancetype)shared {
+    static ZHMenuController *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[ZHMenuController alloc] init];
+    });
+    return inst;
+}
 
-    CGFloat w = self.view.bounds.size.width;
-    CGFloat pad = 24.0;
-    CGFloat contentW = w - pad * 2;
+- (void)zh_refreshStatus {
+    if (!zh_liveInfoLabel) return;
+    if (zh_isEnabled()) {
+        zh_liveInfoLabel.text = [NSString stringWithFormat:@"Bật • 1 nhấp = %ld tim", (long)zh_getHeartPerTap()];
+        zh_liveInfoLabel.textColor = [UIColor systemGreenColor];
+    } else {
+        zh_liveInfoLabel.text = @"Đang tắt";
+        zh_liveInfoLabel.textColor = [UIColor systemOrangeColor];
+    }
+}
 
-    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, 70, contentW, 36)];
-    titleLabel.text = @"❤️ Zalo Heart Menu";
-    titleLabel.textColor = [UIColor whiteColor];
-    titleLabel.font = [UIFont boldSystemFontOfSize:24];
-    titleLabel.textAlignment = NSTextAlignmentCenter;
-    [self.view addSubview:titleLabel];
+- (void)toggleMenu {
+    UIWindow *host = zh_activeWindow();
+    if (!host) return;
 
-    UILabel *switchTitle = [[UILabel alloc] initWithFrame:CGRectMake(pad, 130, contentW - 70, 34)];
-    switchTitle.text = @"Bật chỉnh số tim:";
-    switchTitle.textColor = [UIColor colorWithWhite:0.9 alpha:1.0];
-    switchTitle.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
-    [self.view addSubview:switchTitle];
+    if (zh_menuCardView && zh_menuCardView.superview == host) {
+        BOOL nextHidden = !zh_menuCardView.hidden;
+        zh_menuCardView.hidden = nextHidden;
+        if (!nextHidden) {
+            zh_liveCountField.text = [NSString stringWithFormat:@"%ld", (long)zh_getHeartPerTap()];
+            [self zh_refreshStatus];
+            [host bringSubviewToFront:zh_menuCardView];
+        }
+        return;
+    }
 
-    self.enableSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w - pad - 51, 132, 51, 31)];
-    self.enableSwitch.on = zh_isEnabled();
-    [self.enableSwitch addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
-    [self.view addSubview:self.enableSwitch];
+    [zh_menuCardView removeFromSuperview];
+    zh_menuCardView = nil;
 
-    UILabel *countLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, 185, contentW, 28)];
-    countLabel.text = @"Số tim mỗi tin nhắn (1 - 100.000):";
-    countLabel.textColor = [UIColor lightGrayColor];
-    countLabel.font = [UIFont systemFontOfSize:15];
-    [self.view addSubview:countLabel];
+    CGFloat cardW = MIN(310.0, host.bounds.size.width - 32.0);
+    CGFloat cardH = 290.0;
+    CGFloat startX = (host.bounds.size.width - cardW) * 0.5;
+    CGFloat startY = 130.0;
 
-    self.countField = [[UITextField alloc] initWithFrame:CGRectMake(pad, 222, contentW, 52)];
-    self.countField.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
-    self.countField.textColor = [UIColor whiteColor];
-    self.countField.layer.cornerRadius = 12;
-    self.countField.layer.borderWidth = 1.0;
-    self.countField.layer.borderColor = [UIColor colorWithWhite:0.3 alpha:1.0].CGColor;
-    self.countField.keyboardType = UIKeyboardTypeNumberPad;
-    self.countField.textAlignment = NSTextAlignmentCenter;
-    self.countField.font = [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightBold];
-    self.countField.text = [NSString stringWithFormat:@"%ld", (long)zh_getHeartCount()];
-    self.countField.delegate = self;
-    [self.view addSubview:self.countField];
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(startX, startY, cardW, cardH)];
+    card.backgroundColor = [UIColor colorWithRed:0.11 green:0.12 blue:0.15 alpha:0.97];
+    card.layer.cornerRadius = 16.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    card.layer.shadowColor = [UIColor blackColor].CGColor;
+    card.layer.shadowOpacity = 0.45;
+    card.layer.shadowRadius = 12.0;
+    card.layer.shadowOffset = CGSizeMake(0, 6);
 
-    NSArray<NSNumber *> *presets = @[@100, @999, @5000, @99999];
-    CGFloat spacing = 10.0;
-    CGFloat btnW = (contentW - spacing * (presets.count - 1)) / presets.count;
+    // Thanh tiêu đề (kéo chỗ này để di chuyển menu)
+    UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, 44)];
+    dragBar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    dragBar.layer.cornerRadius = 16.0;
+    dragBar.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
 
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, cardW - 84, 44)];
+    title.text = @"❤️ Tim / Lần Nhấp (Kéo tôi)";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont boldSystemFontOfSize:15];
+    [dragBar addSubview:title];
+
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 62, 6, 51, 31)];
+    sw.transform = CGAffineTransformMakeScale(0.85, 0.85);
+    sw.on = zh_isEnabled();
+    [sw addTarget:self action:@selector(switchToggled:) forControlEvents:UIControlEventValueChanged];
+    [dragBar addSubview:sw];
+
+    UIPanGestureRecognizer *menuPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDragMenu:)];
+    [dragBar addGestureRecognizer:menuPan];
+    [card addSubview:dragBar];
+
+    // Ô nhập số tim cho 1 lần nhấp
+    UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(16, 56, cardW - 32, 44)];
+    tf.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+    tf.textColor = [UIColor whiteColor];
+    tf.placeholder = @"Nhập số tim (vd: 100)";
+    tf.keyboardType = UIKeyboardTypeNumberPad;
+    tf.textAlignment = NSTextAlignmentCenter;
+    tf.font = [UIFont monospacedDigitSystemFontOfSize:20 weight:UIFontWeightBold];
+    tf.layer.cornerRadius = 10.0;
+    tf.layer.borderWidth = 1.0;
+    tf.layer.borderColor = [UIColor systemBlueColor].CGColor;
+    tf.text = [NSString stringWithFormat:@"%ld", (long)zh_getHeartPerTap()];
+    tf.delegate = self;
+    [card addSubview:tf];
+    zh_liveCountField = tf;
+
+    // Nút chọn nhanh số tim
+    NSArray<NSNumber *> *presets = @[@100, @500, @1000, @5000];
+    CGFloat gap = 8.0;
+    CGFloat pBtnW = (cardW - 32.0 - gap * (presets.count - 1)) / presets.count;
     for (NSUInteger i = 0; i < presets.count; i++) {
         NSInteger val = presets[i].integerValue;
-        UIButton *pBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        pBtn.frame = CGRectMake(pad + i * (btnW + spacing), 286, btnW, 38);
-        pBtn.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1.0];
-        [pBtn setTitle:[NSString stringWithFormat:@"%ld", (long)val] forState:UIControlStateNormal];
-        [pBtn setTitleColor:[UIColor systemTealColor] forState:UIControlStateNormal];
-        pBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-        pBtn.layer.cornerRadius = 8;
-        pBtn.tag = val;
-        [pBtn addTarget:self action:@selector(presetTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [self.view addSubview:pBtn];
+        UIButton *pb = [UIButton buttonWithType:UIButtonTypeSystem];
+        pb.frame = CGRectMake(16 + i * (pBtnW + gap), 110, pBtnW, 32);
+        pb.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.09];
+        [pb setTitle:[NSString stringWithFormat:@"%ld", (long)val] forState:UIControlStateNormal];
+        [pb setTitleColor:[UIColor systemTealColor] forState:UIControlStateNormal];
+        pb.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        pb.layer.cornerRadius = 8.0;
+        pb.tag = val;
+        [pb addTarget:self action:@selector(presetClicked:) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:pb];
     }
 
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, 338, contentW, 24)];
-    self.statusLabel.textAlignment = NSTextAlignmentCenter;
-    self.statusLabel.font = [UIFont systemFontOfSize:14];
-    [self zh_refreshStatusLabel];
-    [self.view addSubview:self.statusLabel];
+    // Dòng trạng thái
+    UILabel *info = [[UILabel alloc] initWithFrame:CGRectMake(16, 150, cardW - 32, 24)];
+    info.textAlignment = NSTextAlignmentCenter;
+    info.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    [card addSubview:info];
+    zh_liveInfoLabel = info;
+    [self zh_refreshStatus];
 
+    // Nút Lưu
     UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    saveBtn.frame = CGRectMake(pad, 380, contentW, 50);
+    saveBtn.frame = CGRectMake(16, 184, cardW - 32, 42);
     saveBtn.backgroundColor = [UIColor systemBlueColor];
-    [saveBtn setTitle:@"💾 Lưu cấu hình" forState:UIControlStateNormal];
+    [saveBtn setTitle:@"💾 Lưu số tim" forState:UIControlStateNormal];
     [saveBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    saveBtn.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-    saveBtn.layer.cornerRadius = 12;
-    [saveBtn addTarget:self action:@selector(saveTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:saveBtn];
+    saveBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    saveBtn.layer.cornerRadius = 10.0;
+    [saveBtn addTarget:self action:@selector(saveCount) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:saveBtn];
 
-    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    closeBtn.frame = CGRectMake(pad, 444, contentW, 50);
-    closeBtn.backgroundColor = [UIColor colorWithWhite:0.26 alpha:1.0];
-    [closeBtn setTitle:@"✖️ Đóng menu" forState:UIControlStateNormal];
-    [closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-    closeBtn.layer.cornerRadius = 12;
-    [closeBtn addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:closeBtn];
+    // Nút Ẩn menu
+    UIButton *hideBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    hideBtn.frame = CGRectMake(16, 234, cardW - 32, 38);
+    hideBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+    [hideBtn setTitle:@"Ẩn menu" forState:UIControlStateNormal];
+    [hideBtn setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
+    hideBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    hideBtn.layer.cornerRadius = 10.0;
+    [hideBtn addTarget:self action:@selector(closeMenu) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:hideBtn];
 
-    UITapGestureRecognizer *tapBg = [[UITapGestureRecognizer alloc] initWithTarget:self.view action:@selector(endEditing:)];
-    tapBg.cancelsTouchesInView = NO;
-    [self.view addGestureRecognizer:tapBg];
+    [host addSubview:card];
+    zh_menuCardView = card;
 }
 
-- (void)zh_refreshStatusLabel {
-    if (zh_isEnabled()) {
-        self.statusLabel.text = [NSString stringWithFormat:@"Đang bật • Số tim áp dụng: %ld", (long)zh_getHeartCount()];
-        self.statusLabel.textColor = [UIColor systemGreenColor];
-    } else {
-        self.statusLabel.text = @"Đang tắt";
-        self.statusLabel.textColor = [UIColor systemOrangeColor];
-    }
+- (void)closeMenu {
+    [zh_menuCardView endEditing:YES];
+    zh_menuCardView.hidden = YES;
 }
 
-- (void)switchChanged:(UISwitch *)sender {
+- (void)saveCount {
+    [zh_menuCardView endEditing:YES];
+    NSInteger val = [zh_liveCountField.text integerValue];
+    zh_setHeartPerTap(val);
+    zh_liveCountField.text = [NSString stringWithFormat:@"%ld", (long)zh_getHeartPerTap()];
+    [self zh_refreshStatus];
+}
+
+- (void)switchToggled:(UISwitch *)sender {
     zh_setEnabled(sender.isOn);
-    [self zh_refreshStatusLabel];
+    [self zh_refreshStatus];
 }
 
-- (void)presetTapped:(UIButton *)sender {
-    self.countField.text = [NSString stringWithFormat:@"%ld", (long)sender.tag];
+- (void)presetClicked:(UIButton *)sender {
+    zh_liveCountField.text = [NSString stringWithFormat:@"%ld", (long)sender.tag];
+    zh_setHeartPerTap(sender.tag);
+    [self zh_refreshStatus];
 }
 
-- (void)saveTapped {
-    [self.view endEditing:YES];
-    NSInteger v = [self.countField.text integerValue];
-    zh_setHeartCount(v);
-    self.enableSwitch.on = YES;
-    self.countField.text = [NSString stringWithFormat:@"%ld", (long)zh_getHeartCount()];
-    [self zh_refreshStatusLabel];
+- (void)handleDragMenu:(UIPanGestureRecognizer *)pan {
+    UIView *card = zh_menuCardView;
+    UIView *superview = card.superview;
+    if (!card || !superview) return;
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"✅ Đã lưu"
-                                                                  message:[NSString stringWithFormat:@"Số tim hiện tại: %ld", (long)zh_getHeartCount()]
-                                                           preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    CGPoint delta = [pan translationInView:superview];
+    CGFloat halfW = card.bounds.size.width * 0.5;
+    CGFloat halfH = card.bounds.size.height * 0.5;
+
+    CGFloat nx = MAX(halfW + 6.0, MIN(superview.bounds.size.width - halfW - 6.0, card.center.x + delta.x));
+    CGFloat ny = MAX(halfH + 36.0, MIN(superview.bounds.size.height - halfH - 36.0, card.center.y + delta.y));
+
+    card.center = CGPointMake(nx, ny);
+    [pan setTranslation:CGPointMake(0.0, 0.0) inView:superview];
 }
 
-- (void)closeTapped {
-    [self.view endEditing:YES];
-    zh_menuWindow.hidden = YES;
-    zh_menuWindow = nil;
+- (void)handleDragButton:(UIPanGestureRecognizer *)pan {
+    UIView *btn = pan.view;
+    UIView *superview = btn.superview;
+    if (!btn || !superview) return;
+
+    CGPoint delta = [pan translationInView:superview];
+    CGFloat halfW = btn.bounds.size.width * 0.5;
+    CGFloat halfH = btn.bounds.size.height * 0.5;
+
+    CGFloat nx = MAX(halfW + 6.0, MIN(superview.bounds.size.width - halfW - 6.0, btn.center.x + delta.x));
+    CGFloat ny = MAX(halfH + 36.0, MIN(superview.bounds.size.height - halfH - 36.0, btn.center.y + delta.y));
+
+    btn.center = CGPointMake(nx, ny);
+    [pan setTranslation:CGPointMake(0.0, 0.0) inView:superview];
 }
 
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string {
@@ -193,165 +297,75 @@ static void zh_setEnabled(BOOL enabled) {
 @end
 
 // ==========================================
-// 3. Nút Nổi (Floating Button) & Hiển Thị Menu
+// 4. Đảm Bảo Nút Nổi Luôn Xuất Hiện & Kéo Được
 // ==========================================
-static void zh_showMenu(void) {
-    if (zh_menuWindow) {
-        zh_menuWindow.hidden = NO;
-        [zh_menuWindow makeKeyAndVisible];
-        return;
-    }
-
-    UIWindowScene *activeScene = nil;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive &&
-            [scene isKindOfClass:[UIWindowScene class]]) {
-            activeScene = (UIWindowScene *)scene;
-            break;
-        }
-    }
-
-    if (activeScene) {
-        zh_menuWindow = [[UIWindow alloc] initWithWindowScene:activeScene];
-        zh_menuWindow.frame = activeScene.coordinateSpace.bounds;
-    } else {
-        zh_menuWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    }
-
-    zh_menuWindow.windowLevel = UIWindowLevelAlert + 1;
-    zh_menuWindow.backgroundColor = [UIColor clearColor];
-    zh_menuWindow.rootViewController = [[ZHMenuViewController alloc] init];
-    [zh_menuWindow makeKeyAndVisible];
-}
-
-@interface UIButton (ZHFloatingAction)
-- (void)zh_onFloatingButtonTap;
-- (void)zh_onFloatingButtonPan:(UIPanGestureRecognizer *)pan;
-@end
-
-@implementation UIButton (ZHFloatingAction)
-
-- (void)zh_onFloatingButtonTap {
-    zh_showMenu();
-}
-
-- (void)zh_onFloatingButtonPan:(UIPanGestureRecognizer *)pan {
-    UIView *superview = self.superview;
-    if (!superview) return;
-
-    CGPoint delta = [pan translationInView:superview];
-    CGFloat halfW = self.bounds.size.width * 0.5;
-    CGFloat halfH = self.bounds.size.height * 0.5;
-
-    CGFloat newX = self.center.x + delta.x;
-    CGFloat newY = self.center.y + delta.y;
-
-    newX = MAX(halfW + 8.0, MIN(superview.bounds.size.width - halfW - 8.0, newX));
-    newY = MAX(halfH + 44.0, MIN(superview.bounds.size.height - halfH - 44.0, newY));
-
-    self.center = CGPointMake(newX, newY);
-    [pan setTranslation:CGPointMake(0.0, 0.0) inView:superview];
-}
-
-@end
-
-static UIWindow *zh_pickHostWindow(void) {
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive &&
-            [scene isKindOfClass:[UIWindowScene class]]) {
-            UIWindowScene *ws = (UIWindowScene *)scene;
-            for (UIWindow *w in ws.windows) {
-                if (w.isKeyWindow && w != zh_menuWindow && !w.hidden) {
-                    return w;
-                }
-            }
-            for (UIWindow *w in ws.windows) {
-                if (w != zh_menuWindow && !w.hidden) {
-                    return w;
-                }
-            }
-        }
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return [UIApplication sharedApplication].keyWindow;
-#pragma clang diagnostic pop
-}
-
-static void zh_ensureFloatingButton(void) {
+static void zh_ensureFloatingButtonNow(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            zh_ensureFloatingButton();
+            zh_ensureFloatingButtonNow();
         });
         return;
     }
 
-    UIWindow *host = zh_pickHostWindow();
+    UIWindow *host = zh_activeWindow();
     if (!host) return;
 
-    if (zh_floatingButton && zh_floatingButton.superview == host) {
-        [host bringSubviewToFront:zh_floatingButton];
+    if (zh_floatingBtn && zh_floatingBtn.superview == host) {
+        [host bringSubviewToFront:zh_floatingBtn];
+        if (zh_menuCardView && zh_menuCardView.superview == host && !zh_menuCardView.hidden) {
+            [host bringSubviewToFront:zh_menuCardView];
+        }
         return;
     }
 
-    if (zh_floatingButton) {
-        [zh_floatingButton removeFromSuperview];
-    }
+    [zh_floatingBtn removeFromSuperview];
 
     CGFloat w = host.bounds.size.width;
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.frame = CGRectMake(w - 72.0, 110.0, 54.0, 54.0);
-    btn.backgroundColor = [UIColor colorWithRed:0.0 green:0.48 blue:1.0 alpha:0.92];
-    btn.layer.cornerRadius = 27.0;
+    btn.frame = CGRectMake(w - 68.0, 100.0, 52.0, 52.0);
+    btn.backgroundColor = [UIColor colorWithRed:0.0 green:0.48 blue:1.0 alpha:0.95];
+    btn.layer.cornerRadius = 26.0;
     btn.layer.shadowColor = [UIColor blackColor].CGColor;
-    btn.layer.shadowOpacity = 0.35;
+    btn.layer.shadowOpacity = 0.4;
     btn.layer.shadowRadius = 6.0;
     btn.layer.shadowOffset = CGSizeMake(0, 3);
     [btn setTitle:@"❤️" forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont systemFontOfSize:25];
+    btn.titleLabel.font = [UIFont systemFontOfSize:24];
 
-    [btn addTarget:btn action:@selector(zh_onFloatingButtonTap) forControlEvents:UIControlEventTouchUpInside];
+    [btn addTarget:[ZHMenuController shared] action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
 
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:btn action:@selector(zh_onFloatingButtonPan:)];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[ZHMenuController shared] action:@selector(handleDragButton:)];
     [btn addGestureRecognizer:pan];
 
     [host addSubview:btn];
-    zh_floatingButton = btn;
+    zh_floatingBtn = btn;
+
+    if (zh_menuCardView && zh_menuCardView.superview != host) {
+        [zh_menuCardView removeFromSuperview];
+        [host addSubview:zh_menuCardView];
+    }
 }
 
-// ==========================================
-// 4. Hook Vòng Đời App & Vị Trí Hook Reaction
-// ==========================================
-static BOOL (*zh_orig_didFinishLaunching)(id, SEL, id, id) = NULL;
+static void zh_startOverlayWatcher(void) {
+    // Thử gắn ngay và kiểm tra lại mỗi 2 giây trong 60 giây đầu để không bị mất khi Zalo đổi scene/window
+    zh_ensureFloatingButtonNow();
 
-static BOOL zh_swizzled_didFinishLaunching(UIApplication *self, SEL _cmd, UIApplication *application, NSDictionary *launchOptions) {
-    BOOL result = zh_orig_didFinishLaunching ? zh_orig_didFinishLaunching(self, _cmd, application, launchOptions) : YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        zh_ensureFloatingButton();
+    __block int ticks = 0;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), (uint64_t)(2.0 * NSEC_PER_SEC), (uint64_t)(0.3 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(timer, ^{
+        zh_ensureFloatingButtonNow();
+        ticks++;
+        if (ticks >= 30) {
+            dispatch_source_cancel(timer);
+        }
     });
-    return result;
-}
-
-static NSInteger (*zh_orig_reactionCount)(id, SEL) = NULL;
-
-static NSInteger zh_swizzled_reactionCount(id self, SEL _cmd) {
-    NSInteger origVal = zh_orig_reactionCount ? zh_orig_reactionCount(self, _cmd) : 0;
-    if (!zh_isEnabled()) return origVal;
-    NSInteger customCount = zh_getHeartCount();
-    return origVal > 0 ? (origVal + customCount - 1) : customCount;
-}
-
-static void zh_installReactionHooks(void) {
-    (void)zh_swizzled_reactionCount;
+    dispatch_resume(timer);
 }
 
 __attribute__((constructor))
-static void zh_tweak_init(void) {
-    Method appLaunchMethod = class_getInstanceMethod([UIApplication class], @selector(application:didFinishLaunchingWithOptions:));
-    if (appLaunchMethod) {
-        zh_orig_didFinishLaunching = (BOOL (*)(id, SEL, id, id))method_getImplementation(appLaunchMethod);
-        method_setImplementation(appLaunchMethod, (IMP)zh_swizzled_didFinishLaunching);
-    }
-
-    zh_installReactionHooks();
+static void zh_entry(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        zh_startOverlayWatcher();
+    });
 }
