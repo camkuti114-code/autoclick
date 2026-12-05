@@ -58,10 +58,11 @@ static UITextField *gDummyKeyboardField = nil;
 + (void)resetAllAction;
 + (void)toggleKeyboardAction;
 + (void)refreshMenuUI;
++ (void)raiseOverlayAboveKeyboard;
 @end
 
 // ============================================================================
-// MARK: - Overlay Window (Cho touch xuyên qua khi đang chạy)
+// MARK: - Overlay Window (Đè trên bàn phím + cho touch xuyên qua khi chạy)
 // ============================================================================
 @interface AutoClickMultiOverlayWindow : UIWindow
 @end
@@ -84,7 +85,7 @@ static UITextField *gDummyKeyboardField = nil;
 @end
 
 // ============================================================================
-// MARK: - Key Window Helper
+// MARK: - Key Window & Keyboard Window Helpers
 // ============================================================================
 static UIWindow *GetTargetKeyWindow(void) {
     if (@available(iOS 13.0, *)) {
@@ -111,8 +112,82 @@ static UIWindow *GetTargetKeyWindow(void) {
     return nil;
 }
 
+static CGFloat GetMaxOtherWindowLevel(void) {
+    CGFloat maxLevel = UIWindowLevelAlert + 200.0;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *w in ws.windows) {
+                    if (w != gOverlayWindow && !w.isHidden && w.windowLevel > maxLevel) {
+                        maxLevel = w.windowLevel;
+                    }
+                }
+            }
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w != gOverlayWindow && !w.isHidden && w.windowLevel > maxLevel) {
+            maxLevel = w.windowLevel;
+        }
+    }
+#pragma clang diagnostic pop
+    return maxLevel + 50.0;
+}
+
+static void EnsureOverlayOnTopOfKeyboard(void) {
+    if (!gOverlayWindow) return;
+    UIWindow *keyWindow = GetTargetKeyWindow();
+    if (@available(iOS 13.0, *)) {
+        if (keyWindow && keyWindow.windowScene && gOverlayWindow.windowScene != keyWindow.windowScene) {
+            gOverlayWindow.windowScene = keyWindow.windowScene;
+        }
+    }
+    CGFloat topLevel = GetMaxOtherWindowLevel();
+    if (gOverlayWindow.windowLevel < topLevel) {
+        gOverlayWindow.windowLevel = topLevel;
+    }
+    gOverlayWindow.hidden = NO;
+    if (gOverlayWindow.rootViewController && gOverlayWindow.rootViewController.view) {
+        [gOverlayWindow.rootViewController.view.superview bringSubviewToFront:gOverlayWindow.rootViewController.view];
+    }
+}
+
+static UIResponder *FindFirstResponderInView(UIView *view) {
+    if (view.isFirstResponder) return view;
+    for (UIView *sub in view.subviews) {
+        UIResponder *r = FindFirstResponderInView(sub);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static UIResponder *FindActiveFirstResponder(void) {
+    UIWindow *kw = GetTargetKeyWindow();
+    if (kw) {
+        UIResponder *r = FindFirstResponderInView(kw);
+        if (r) return r;
+    }
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *w in ws.windows) {
+                    if (w != gOverlayWindow) {
+                        UIResponder *r = FindFirstResponderInView(w);
+                        if (r) return r;
+                    }
+                }
+            }
+        }
+    }
+    return nil;
+}
+
 // ============================================================================
-// MARK: - Touch Simulation + Keyboard Trigger
+// MARK: - Touch Simulation + Keyboard Typing Support
 // ============================================================================
 typedef void *(*IOHIDCreateDigitizerFunc)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
                                            double, double, double, double, double,
@@ -183,16 +258,52 @@ static void TrySimulateIOHIDTap(CGPoint point) {
     });
 }
 
+static BOOL TryTriggerKeyViewOnKeyboardWindows(CGPoint point) {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *w in ws.windows) {
+                    if (w == gOverlayWindow || w.isHidden) continue;
+                    NSString *clsName = NSStringFromClass([w class]);
+                    if ([clsName containsString:@"Keyboard"] || [clsName containsString:@"RemoteKeyboard"] || w.windowLevel > UIWindowLevelNormal) {
+                        CGPoint pt = [w convertPoint:point fromView:nil];
+                        UIView *hit = [w hitTest:pt withEvent:nil];
+                        if (hit) {
+                            UIView *cur = hit;
+                            while (cur) {
+                                if ([cur isKindOfClass:[UIControl class]]) {
+                                    UIControl *ctrl = (UIControl *)cur;
+                                    [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
+                                    [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+                                    return YES;
+                                }
+                                cur = cur.superview;
+                            }
+                            // Nếu là view phím ảo không kế thừa UIControl, thử gửi ký tự nếu có text
+                            if ([hit isKindOfClass:[UILabel class]]) {
+                                NSString *txt = ((UILabel *)hit).text;
+                                if (txt.length == 1) {
+                                    UIResponder *responder = FindActiveFirstResponder();
+                                    if (responder && responder != gDummyKeyboardField && [responder conformsToProtocol:@protocol(UIKeyInput)]) {
+                                        [(id<UIKeyInput>)responder insertText:txt];
+                                        return YES;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return NO;
+}
+
 static void TriggerViewTapAndKeyboard(UIView *view) {
     UIView *cur = view;
     while (cur) {
-        if ([cur isKindOfClass:[UITextField class]] || [cur isKindOfClass:[UITextView class]]) {
-            if (!cur.isFirstResponder) {
-                [cur becomeFirstResponder];
-            }
-            return;
-        }
-        if ([cur conformsToProtocol:@protocol(UITextInput)]) {
+        if ([cur isKindOfClass:[UITextField class]] || [cur isKindOfClass:[UITextView class]] || [cur conformsToProtocol:@protocol(UITextInput)]) {
             if (!cur.isFirstResponder) {
                 [cur becomeFirstResponder];
             }
@@ -215,13 +326,15 @@ static void TriggerViewTapAndKeyboard(UIView *view) {
 }
 
 static void TapAtPoint(CGPoint point) {
-    UIWindow *window = GetTargetKeyWindow();
-    if (!window) return;
-
-    // 1. Thử IOHID (nếu môi trường hỗ trợ)
+    EnsureOverlayOnTopOfKeyboard();
     TrySimulateIOHIDTap(point);
 
-    // 2. Kích hoạt trực tiếp control / ô nhập liệu / gesture tại điểm chạm
+    if (TryTriggerKeyViewOnKeyboardWindows(point)) {
+        return;
+    }
+
+    UIWindow *window = GetTargetKeyWindow();
+    if (!window) return;
     CGPoint ptInWindow = [window convertPoint:point fromView:nil];
     UIView *hit = [window hitTest:ptInWindow withEvent:nil];
     if (hit) {
@@ -244,6 +357,10 @@ static void ToggleSystemKeyboard(void) {
         [gDummyKeyboardField resignFirstResponder];
     } else {
         [gDummyKeyboardField becomeFirstResponder];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            EnsureOverlayOnTopOfKeyboard();
+        });
     }
 }
 
@@ -268,15 +385,15 @@ static void UpdateNodeVisuals(void) {
         BOOL isActiveStep = (gIsRunning && !gIsPaused && i == gCurrentStepIndex);
 
         if (isActiveStep) {
-            node.badgeView.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+            node.badgeView.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.88];
             node.badgeView.layer.borderColor = [UIColor whiteColor].CGColor;
             node.badgeView.layer.borderWidth = 2.5;
         } else if (isSelected) {
-            node.badgeView.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.85];
+            node.badgeView.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.88];
             node.badgeView.layer.borderColor = [UIColor yellowColor].CGColor;
             node.badgeView.layer.borderWidth = 2.5;
         } else {
-            node.badgeView.backgroundColor = [[UIColor cyanColor] colorWithAlphaComponent:0.45];
+            node.badgeView.backgroundColor = [[UIColor cyanColor] colorWithAlphaComponent:0.55];
             node.badgeView.layer.borderColor = [UIColor cyanColor].CGColor;
             node.badgeView.layer.borderWidth = 1.5;
         }
@@ -358,7 +475,7 @@ static void SetupDefaultNodes(void) {
     [gNodes removeAllObjects];
 
     CGRect b = [UIScreen mainScreen].bounds;
-    CGPoint center = CGPointMake(b.size.width * 0.5, b.size.height * 0.5);
+    CGPoint center = CGPointMake(b.size.width * 0.5, b.size.height * 0.45);
     CreateNodeAtIndex(0, center, 1.0f);
 
     gSelectedNodeIndex = 0;
@@ -377,7 +494,7 @@ static void BuildMenuViewIfNeeded(void) {
     CGFloat w = MIN(310.0, b.size.width - 20.0);
     CGFloat h = 285.0;
     CGFloat x = (b.size.width - w) * 0.5;
-    CGFloat y = 90.0;
+    CGFloat y = 80.0;
 
     gMenuView = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
     gMenuView.backgroundColor = [[UIColor colorWithWhite:0.12 alpha:0.96] colorWithAlphaComponent:0.96];
@@ -412,7 +529,6 @@ static void BuildMenuViewIfNeeded(void) {
     [closeBtn addTarget:[AutoClickMultiUI class] action:@selector(handleFloatingTap:) forControlEvents:UIControlEventTouchUpInside];
     [dragBar addSubview:closeBtn];
 
-    // Hàng 1: Thêm / Bớt nút (+ / -) & Số lượng
     UIButton *minusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     minusBtn.frame = CGRectMake(14, 44, 54, 34);
     [minusBtn setTitle:@"-" forState:UIControlStateNormal];
@@ -439,7 +555,6 @@ static void BuildMenuViewIfNeeded(void) {
     [plusBtn addTarget:[AutoClickMultiUI class] action:@selector(addNodeAction) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:plusBtn];
 
-    // Hàng 2: Nút đang chọn & số giây riêng
     gSelectedLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 86, 125, 22)];
     gSelectedLabel.textColor = [UIColor orangeColor];
     gSelectedLabel.font = [UIFont boldSystemFontOfSize:13.0];
@@ -451,7 +566,6 @@ static void BuildMenuViewIfNeeded(void) {
     gDelayValueLabel.textAlignment = NSTextAlignmentRight;
     [gMenuView addSubview:gDelayValueLabel];
 
-    // Hàng 3: -0.1s | Slider | +0.1s
     UIButton *subSecBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     subSecBtn.frame = CGRectMake(14, 114, 42, 30);
     subSecBtn.tag = -1;
@@ -480,7 +594,6 @@ static void BuildMenuViewIfNeeded(void) {
     [addSecBtn addTarget:[AutoClickMultiUI class] action:@selector(stepDelayAction:) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:addSecBtn];
 
-    // Hàng 4: Ngưng / Tiếp tục + Dừng + Reset
     CGFloat gap = 8.0;
     CGFloat btnW = (w - 28.0 - gap * 2.0) / 3.0;
     CGFloat rowY = 156.0;
@@ -514,7 +627,6 @@ static void BuildMenuViewIfNeeded(void) {
     [resetBtn addTarget:[AutoClickMultiUI class] action:@selector(resetAllAction) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:resetBtn];
 
-    // Hàng 5: Nút Bàn phím
     UIButton *kbBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     kbBtn.frame = CGRectMake(14, 204, w - 28, 36);
     [kbBtn setTitle:@"BÀN PHÍM (HIỆN / ẨN)" forState:UIControlStateNormal];
@@ -535,8 +647,26 @@ static void BuildMenuViewIfNeeded(void) {
     [AutoClickMultiUI refreshMenuUI];
 }
 
+static void RegisterKeyboardObservers(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:[AutoClickMultiUI class]
+               selector:@selector(raiseOverlayAboveKeyboard)
+                   name:UIKeyboardWillShowNotification
+                 object:nil];
+        [nc addObserver:[AutoClickMultiUI class]
+               selector:@selector(raiseOverlayAboveKeyboard)
+                   name:UIKeyboardDidShowNotification
+                 object:nil];
+    });
+}
+
 static void CreateOverlayWindow(void) {
-    if (gOverlayWindow) return;
+    if (gOverlayWindow) {
+        EnsureOverlayOnTopOfKeyboard();
+        return;
+    }
     UIWindow *keyWindow = GetTargetKeyWindow();
     if (!keyWindow) return;
 
@@ -551,7 +681,7 @@ static void CreateOverlayWindow(void) {
             gOverlayWindow.windowScene = keyWindow.windowScene;
         }
     }
-    gOverlayWindow.windowLevel = UIWindowLevelAlert + 100;
+    gOverlayWindow.windowLevel = GetMaxOtherWindowLevel();
     gOverlayWindow.backgroundColor = [UIColor clearColor];
 
     UIViewController *vc = [[UIViewController alloc] init];
@@ -587,6 +717,8 @@ static void CreateOverlayWindow(void) {
 
     SetupDefaultNodes();
     BuildMenuViewIfNeeded();
+    RegisterKeyboardObservers();
+    EnsureOverlayOnTopOfKeyboard();
 }
 
 // ============================================================================
@@ -594,7 +726,12 @@ static void CreateOverlayWindow(void) {
 // ============================================================================
 @implementation AutoClickMultiUI
 
++ (void)raiseOverlayAboveKeyboard {
+    EnsureOverlayOnTopOfKeyboard();
+}
+
 + (void)handleFloatingPan:(UIPanGestureRecognizer *)g {
+    EnsureOverlayOnTopOfKeyboard();
     if (!gFloatingBtn || !gFloatingBtn.superview) return;
     CGPoint p = [g translationInView:gFloatingBtn.superview];
     gFloatingBtn.center = CGPointMake(gFloatingBtn.center.x + p.x, gFloatingBtn.center.y + p.y);
@@ -602,6 +739,7 @@ static void CreateOverlayWindow(void) {
 }
 
 + (void)handleFloatingTap:(UITapGestureRecognizer *)g {
+    EnsureOverlayOnTopOfKeyboard();
     BuildMenuViewIfNeeded();
     if (!gMenuView) return;
     gMenuView.hidden = !gMenuView.hidden;
@@ -612,6 +750,7 @@ static void CreateOverlayWindow(void) {
 }
 
 + (void)handleMenuPan:(UIPanGestureRecognizer *)g {
+    EnsureOverlayOnTopOfKeyboard();
     if (!gMenuView || !gMenuView.superview) return;
     CGPoint p = [g translationInView:gMenuView.superview];
     gMenuView.center = CGPointMake(gMenuView.center.x + p.x, gMenuView.center.y + p.y);
@@ -619,6 +758,7 @@ static void CreateOverlayWindow(void) {
 }
 
 + (void)handleNodePan:(UIPanGestureRecognizer *)g {
+    EnsureOverlayOnTopOfKeyboard();
     if (!g.view || !g.view.superview) return;
     NSInteger foundIdx = NSNotFound;
     for (NSInteger i = 0; i < (NSInteger)gNodes.count; i++) {
@@ -641,6 +781,7 @@ static void CreateOverlayWindow(void) {
 }
 
 + (void)handleNodeTap:(UITapGestureRecognizer *)g {
+    EnsureOverlayOnTopOfKeyboard();
     if (!g.view) return;
     for (NSInteger i = 0; i < (NSInteger)gNodes.count; i++) {
         if (gNodes[i].badgeView == g.view) {
@@ -658,7 +799,7 @@ static void CreateOverlayWindow(void) {
     NSInteger newIdx = (NSInteger)gNodes.count;
     CGFloat offset = (newIdx % 6) * 24.0;
     CGPoint pos = CGPointMake(MIN(b.size.width - 40.0, b.size.width * 0.5 + offset),
-                              MIN(b.size.height - 80.0, b.size.height * 0.5 + offset));
+                              MIN(b.size.height - 80.0, b.size.height * 0.45 + offset));
 
     float defaultDelay = 1.0f;
     if (gSelectedNodeIndex >= 0 && gSelectedNodeIndex < (NSInteger)gNodes.count) {
@@ -802,6 +943,11 @@ static void SwizzleWindowMakeKeyAndVisible(void) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     CreateOverlayWindow();
+                });
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    EnsureOverlayOnTopOfKeyboard();
                 });
             }
         });
