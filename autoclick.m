@@ -5,6 +5,8 @@
 #import <mach/mach_time.h>
 
 static const NSInteger kMaxClickNodes = 20;
+static const void *kOrigInputViewKey = &kOrigInputViewKey;
+static const void *kHasSavedInputViewKey = &kHasSavedInputViewKey;
 
 // ============================================================================
 // MARK: - Model cho từng nút click (thứ tự, vị trí, số giây riêng)
@@ -96,7 +98,7 @@ static UITextField *gTargetInputField = nil;
 @end
 
 // ============================================================================
-// MARK: - iOS System Keyboard Blocker & Key Window Helpers
+// MARK: - iOS System Keyboard Blocker & Responder InputView Patch
 // ============================================================================
 static BOOL IsSystemKeyboardObject(id obj) {
     if (!obj) return NO;
@@ -111,8 +113,63 @@ static BOOL IsSystemKeyboardObject(id obj) {
             [clsName isEqualToString:@"UIKeyboard"]);
 }
 
+static BOOL IsVirtualKeyboardDescendant(id obj) {
+    if (!obj || !gVirtualKeyboardView) return NO;
+    if ([obj isKindOfClass:[UIView class]]) {
+        UIView *v = (UIView *)obj;
+        return (v == gVirtualKeyboardView || [v isDescendantOfView:gVirtualKeyboardView]);
+    }
+    return NO;
+}
+
+static void PatchResponderInputViewForBlocking(UIResponder *responder, BOOL block) {
+    if (!responder || IsVirtualKeyboardDescendant(responder)) return;
+    if (![responder respondsToSelector:@selector(inputView)] ||
+        ![responder respondsToSelector:@selector(setInputView:)]) {
+        return;
+    }
+
+    UIView *currentInput = [responder valueForKey:@"inputView"];
+    BOOL hasSaved = [objc_getAssociatedObject(responder, kHasSavedInputViewKey) boolValue];
+
+    if (block) {
+        if (!hasSaved) {
+            objc_setAssociatedObject(responder, kOrigInputViewKey, currentInput, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(responder, kHasSavedInputViewKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (!currentInput || currentInput.frame.size.height > 1.0) {
+            UIView *emptyView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 1, 0.1)];
+            emptyView.hidden = YES;
+            emptyView.alpha = 0.0;
+            emptyView.userInteractionEnabled = NO;
+            [responder setValue:emptyView forKey:@"inputView"];
+            if ([responder respondsToSelector:@selector(reloadInputViews)]) {
+                [(id)responder reloadInputViews];
+            }
+        }
+    } else if (hasSaved) {
+        UIView *orig = objc_getAssociatedObject(responder, kOrigInputViewKey);
+        [responder setValue:orig forKey:@"inputView"];
+        objc_setAssociatedObject(responder, kOrigInputViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(responder, kHasSavedInputViewKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ([responder respondsToSelector:@selector(reloadInputViews)]) {
+            [(id)responder reloadInputViews];
+        }
+    }
+}
+
+static void ScanAndPatchRespondersInView(UIView *view, BOOL block) {
+    if (!view || IsVirtualKeyboardDescendant(view)) return;
+    if ([view isKindOfClass:[UITextField class]] || [view isKindOfClass:[UITextView class]]) {
+        PatchResponderInputViewForBlocking(view, block);
+    }
+    for (UIView *sub in view.subviews) {
+        ScanAndPatchRespondersInView(sub, block);
+    }
+}
+
 static void SetSystemKeyboardViewState(UIView *view, BOOL blocked) {
-    if (!view || view == gVirtualKeyboardView || [view isDescendantOfView:gVirtualKeyboardView]) return;
+    if (!view || IsVirtualKeyboardDescendant(view)) return;
     if (IsSystemKeyboardObject(view)) {
         view.hidden = blocked;
         view.alpha = blocked ? 0.0 : 1.0;
@@ -154,6 +211,7 @@ static void SyncSystemKeyboardBlockState(void) {
             w.userInteractionEnabled = !gBlockSystemKeyboard;
         }
         SetSystemKeyboardViewState(w, gBlockSystemKeyboard);
+        ScanAndPatchRespondersInView(w, gBlockSystemKeyboard);
     }
 }
 
@@ -1117,6 +1175,12 @@ static void CreateOverlayWindow(void) {
 + (void)toggleBlockSystemKeyboardAction {
     gBlockSystemKeyboard = !gBlockSystemKeyboard;
     SyncSystemKeyboardBlockState();
+    if (gBlockSystemKeyboard) {
+        UIResponder *active = FindActiveTextInputResponder();
+        if (active && !IsVirtualKeyboardDescendant(active)) {
+            PatchResponderInputViewForBlocking(active, YES);
+        }
+    }
     EnsureOverlayTop();
     [self refreshMenuUI];
 }
@@ -1218,44 +1282,69 @@ static void CreateOverlayWindow(void) {
 @end
 
 // ============================================================
-// MARK: - Safe Method Swizzling for -[UIWindow makeKeyAndVisible] & Keyboard Windows
+// MARK: - Safe Method Swizzling for -[UIWindow makeKeyAndVisible] & -[UIResponder becomeFirstResponder]
 // ============================================================
-static void SwizzleWindowMakeKeyAndVisible(void) {
+static void SwizzleWindowAndResponderHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class cls = [UIWindow class];
-        SEL sel = @selector(makeKeyAndVisible);
-        Method method = class_getInstanceMethod(cls, sel);
-        if (!method) return;
+        Class winCls = [UIWindow class];
+        SEL winSel = @selector(makeKeyAndVisible);
+        Method winMethod = class_getInstanceMethod(winCls, winSel);
+        if (winMethod) {
+            IMP originalIMP = method_getImplementation(winMethod);
+            typedef void (*MakeKeyVisibleIMP)(id, SEL);
+            MakeKeyVisibleIMP origFunc = (MakeKeyVisibleIMP)originalIMP;
 
-        IMP originalIMP = method_getImplementation(method);
-        typedef void (*MakeKeyVisibleIMP)(id, SEL);
-        MakeKeyVisibleIMP origFunc = (MakeKeyVisibleIMP)originalIMP;
+            IMP newIMP = imp_implementationWithBlock(^(UIWindow *selfObj) {
+                if (gBlockSystemKeyboard && IsSystemKeyboardObject(selfObj)) {
+                    selfObj.hidden = YES;
+                    selfObj.alpha = 0.0;
+                    selfObj.userInteractionEnabled = NO;
+                    SyncSystemKeyboardBlockState();
+                    return;
+                }
 
-        IMP newIMP = imp_implementationWithBlock(^(UIWindow *selfObj) {
-            if (gBlockSystemKeyboard && IsSystemKeyboardObject(selfObj)) {
-                selfObj.hidden = YES;
-                selfObj.alpha = 0.0;
-                selfObj.userInteractionEnabled = NO;
-                SyncSystemKeyboardBlockState();
-                return;
-            }
+                origFunc(selfObj, winSel);
+                if (!gOverlayWindow && selfObj != gOverlayWindow && !IsSystemKeyboardObject(selfObj)) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        CreateOverlayWindow();
+                    });
+                } else {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        EnsureOverlayTop();
+                    });
+                }
+            });
 
-            origFunc(selfObj, sel);
-            if (!gOverlayWindow && selfObj != gOverlayWindow && !IsSystemKeyboardObject(selfObj)) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    CreateOverlayWindow();
-                });
-            } else {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    EnsureOverlayTop();
-                });
-            }
-        });
+            method_setImplementation(winMethod, newIMP);
+        }
 
-        method_setImplementation(method, newIMP);
+        Class respCls = [UIResponder class];
+        SEL respSel = @selector(becomeFirstResponder);
+        Method respMethod = class_getInstanceMethod(respCls, respSel);
+        if (respMethod) {
+            IMP origRespIMP = method_getImplementation(respMethod);
+            typedef BOOL (*BecomeFirstResponderIMP)(id, SEL);
+            BecomeFirstResponderIMP origRespFunc = (BecomeFirstResponderIMP)origRespIMP;
+
+            IMP newRespIMP = imp_implementationWithBlock(^(UIResponder *selfObj) {
+                if (gBlockSystemKeyboard && !IsVirtualKeyboardDescendant(selfObj)) {
+                    PatchResponderInputViewForBlocking(selfObj, YES);
+                }
+                BOOL res = origRespFunc(selfObj, respSel);
+                if (gBlockSystemKeyboard && !IsVirtualKeyboardDescendant(selfObj)) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        SyncSystemKeyboardBlockState();
+                    });
+                }
+                return res;
+            });
+
+            method_setImplementation(respMethod, newRespIMP);
+        }
     });
 }
 
@@ -1265,7 +1354,7 @@ static void SwizzleWindowMakeKeyAndVisible(void) {
 __attribute__((constructor))
 static void AutoClickMultiDylibInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        SwizzleWindowMakeKeyAndVisible();
+        SwizzleWindowAndResponderHooks();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             CreateOverlayWindow();
