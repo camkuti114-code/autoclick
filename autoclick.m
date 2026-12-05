@@ -41,8 +41,8 @@ static UISlider *gDelaySlider = nil;
 static UILabel *gCountLabel = nil;
 static UIButton *gPlayPauseBtn = nil;
 static UIButton *gStopBtn = nil;
+static UITextField *gDummyKeyboardField = nil;
 
-// Forward declarations
 @interface AutoClickMultiUI : NSObject
 + (void)handleFloatingPan:(UIPanGestureRecognizer *)g;
 + (void)handleFloatingTap:(UITapGestureRecognizer *)g;
@@ -56,6 +56,7 @@ static UIButton *gStopBtn = nil;
 + (void)togglePlayPauseAction;
 + (void)stopAction;
 + (void)resetAllAction;
++ (void)toggleKeyboardAction;
 + (void)refreshMenuUI;
 @end
 
@@ -111,7 +112,7 @@ static UIWindow *GetTargetKeyWindow(void) {
 }
 
 // ============================================================================
-// MARK: - Touch Simulation (IOHIDEvent + UIControl fallback)
+// MARK: - Touch Simulation + Keyboard Trigger
 // ============================================================================
 typedef void *(*IOHIDCreateDigitizerFunc)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
                                            double, double, double, double, double,
@@ -150,22 +151,22 @@ static void InitIOHIDIfNeeded(void) {
     });
 }
 
-static BOOL TrySimulateIOHIDTap(CGPoint point) {
+static void TrySimulateIOHIDTap(CGPoint point) {
     InitIOHIDIfNeeded();
     if (!gCreateDigitizer || !gCreateFinger || !gSetInt || !gAppendEvent || !gHIDClient || !gDispatchEvent) {
-        return NO;
+        return;
     }
 
     uint64_t ts = mach_absolute_time();
     void *digitizer = gCreateDigitizer(kCFAllocatorDefault, ts, 3, 0, 0,
                                        point.x, point.y, 0, 0, 0, 0, 0, 0);
-    if (!digitizer) return NO;
+    if (!digitizer) return;
 
     void *finger = gCreateFinger(kCFAllocatorDefault, ts, 1, 1, 0,
                                  point.x, point.y, 0, 0, 0);
     if (!finger) {
         CFRelease(digitizer);
-        return NO;
+        return;
     }
 
     gAppendEvent(digitizer, finger);
@@ -180,25 +181,69 @@ static BOOL TrySimulateIOHIDTap(CGPoint point) {
         CFRelease(finger);
         CFRelease(digitizer);
     });
+}
 
-    return YES;
+static void TriggerViewTapAndKeyboard(UIView *view) {
+    UIView *cur = view;
+    while (cur) {
+        if ([cur isKindOfClass:[UITextField class]] || [cur isKindOfClass:[UITextView class]]) {
+            if (!cur.isFirstResponder) {
+                [cur becomeFirstResponder];
+            }
+            return;
+        }
+        if ([cur conformsToProtocol:@protocol(UITextInput)]) {
+            if (!cur.isFirstResponder) {
+                [cur becomeFirstResponder];
+            }
+            return;
+        }
+        if ([cur isKindOfClass:[UIControl class]]) {
+            UIControl *ctrl = (UIControl *)cur;
+            [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
+            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return;
+        }
+        for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
+            if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
+                gr.state = UIGestureRecognizerStateRecognized;
+                return;
+            }
+        }
+        cur = cur.superview;
+    }
 }
 
 static void TapAtPoint(CGPoint point) {
     UIWindow *window = GetTargetKeyWindow();
     if (!window) return;
 
-    if (!TrySimulateIOHIDTap(point)) {
-        CGPoint ptInWindow = [window convertPoint:point fromView:nil];
-        UIView *hit = [window hitTest:ptInWindow withEvent:nil];
-        while (hit && ![hit isKindOfClass:[UIControl class]]) {
-            hit = hit.superview;
-        }
-        if ([hit isKindOfClass:[UIControl class]]) {
-            UIControl *ctrl = (UIControl *)hit;
-            [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
-            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
-        }
+    // 1. Thử IOHID (nếu môi trường hỗ trợ)
+    TrySimulateIOHIDTap(point);
+
+    // 2. Kích hoạt trực tiếp control / ô nhập liệu / gesture tại điểm chạm
+    CGPoint ptInWindow = [window convertPoint:point fromView:nil];
+    UIView *hit = [window hitTest:ptInWindow withEvent:nil];
+    if (hit) {
+        TriggerViewTapAndKeyboard(hit);
+    }
+}
+
+static void ToggleSystemKeyboard(void) {
+    if (!gOverlayWindow || !gOverlayWindow.rootViewController) return;
+    UIView *root = gOverlayWindow.rootViewController.view;
+
+    if (!gDummyKeyboardField) {
+        gDummyKeyboardField = [[UITextField alloc] initWithFrame:CGRectMake(-100, -100, 20, 20)];
+        gDummyKeyboardField.autocorrectionType = UITextAutocorrectionTypeNo;
+        gDummyKeyboardField.spellCheckingType = UITextSpellCheckingTypeNo;
+        [root addSubview:gDummyKeyboardField];
+    }
+
+    if (gDummyKeyboardField.isFirstResponder) {
+        [gDummyKeyboardField resignFirstResponder];
+    } else {
+        [gDummyKeyboardField becomeFirstResponder];
     }
 }
 
@@ -330,7 +375,7 @@ static void BuildMenuViewIfNeeded(void) {
 
     CGRect b = root.bounds;
     CGFloat w = MIN(310.0, b.size.width - 20.0);
-    CGFloat h = 250.0;
+    CGFloat h = 285.0;
     CGFloat x = (b.size.width - w) * 0.5;
     CGFloat y = 90.0;
 
@@ -342,7 +387,6 @@ static void BuildMenuViewIfNeeded(void) {
     gMenuView.hidden = YES;
     [root addSubview:gMenuView];
 
-    // Thanh kéo menu (header)
     UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 34.0)];
     dragBar.backgroundColor = [[UIColor darkGrayColor] colorWithAlphaComponent:0.8];
     dragBar.layer.cornerRadius = 14.0;
@@ -439,8 +483,8 @@ static void BuildMenuViewIfNeeded(void) {
     // Hàng 4: Ngưng / Tiếp tục + Dừng + Reset
     CGFloat gap = 8.0;
     CGFloat btnW = (w - 28.0 - gap * 2.0) / 3.0;
-    CGFloat rowY = 160.0;
-    CGFloat rowH = 42.0;
+    CGFloat rowY = 156.0;
+    CGFloat rowH = 40.0;
 
     gPlayPauseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     gPlayPauseBtn.frame = CGRectMake(14, rowY, btnW, rowH);
@@ -470,8 +514,19 @@ static void BuildMenuViewIfNeeded(void) {
     [resetBtn addTarget:[AutoClickMultiUI class] action:@selector(resetAllAction) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:resetBtn];
 
-    UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 210, w - 24, 30)];
-    hintLbl.text = @"Chạm số nút để chọn chỉnh giây • Kéo số nút để dời";
+    // Hàng 5: Nút Bàn phím
+    UIButton *kbBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    kbBtn.frame = CGRectMake(14, 204, w - 28, 36);
+    [kbBtn setTitle:@"BÀN PHÍM (HIỆN / ẨN)" forState:UIControlStateNormal];
+    [kbBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    kbBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    kbBtn.backgroundColor = [UIColor systemTealColor];
+    kbBtn.layer.cornerRadius = 8.0;
+    [kbBtn addTarget:[AutoClickMultiUI class] action:@selector(toggleKeyboardAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:kbBtn];
+
+    UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 246, w - 24, 30)];
+    hintLbl.text = @"Chạm số nút để chọn giây • Kéo số nút để dời";
     hintLbl.textColor = [UIColor lightGrayColor];
     hintLbl.font = [UIFont systemFontOfSize:11.0];
     hintLbl.textAlignment = NSTextAlignmentCenter;
@@ -507,7 +562,6 @@ static void CreateOverlayWindow(void) {
 
     UIView *root = vc.view;
 
-    // Floating button mở/đóng menu
     CGFloat fSize = 50.0;
     gFloatingBtn = [[UIView alloc] initWithFrame:CGRectMake(bounds.size.width - fSize - 12.0,
                                                             120.0, fSize, fSize)];
@@ -664,7 +718,6 @@ static void CreateOverlayWindow(void) {
         return;
     }
 
-    // Đang chạy -> chuyển giữa Ngưng (Pause) và Tiếp tục (Resume)
     gIsPaused = !gIsPaused;
     if (gIsPaused) {
         CancelPendingStep();
@@ -691,6 +744,10 @@ static void CreateOverlayWindow(void) {
     CancelPendingStep();
     SetupDefaultNodes();
     [self refreshMenuUI];
+}
+
++ (void)toggleKeyboardAction {
+    ToggleSystemKeyboard();
 }
 
 + (void)refreshMenuUI {
