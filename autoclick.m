@@ -28,6 +28,7 @@ static BOOL gIsPaused = NO;
 static NSInteger gCurrentStepIndex = 0;
 static NSInteger gSelectedNodeIndex = 0;
 static BOOL gVirtualKbSymbolsMode = NO;
+static BOOL gBlockSystemKeyboard = NO;
 
 static NSMutableArray<ACClickNode *> *gNodes = nil;
 static dispatch_block_t gPendingStepBlock = nil;
@@ -43,6 +44,8 @@ static UISlider *gDelaySlider = nil;
 static UILabel *gCountLabel = nil;
 static UIButton *gPlayPauseBtn = nil;
 static UIButton *gStopBtn = nil;
+static UIButton *gBlockRealKbBtn = nil;
+static UIButton *gVirtualKbBtn = nil;
 static UITextField *gTargetInputField = nil;
 
 @interface AutoClickMultiUI : NSObject
@@ -59,6 +62,7 @@ static UITextField *gTargetInputField = nil;
 + (void)togglePlayPauseAction;
 + (void)stopAction;
 + (void)resetAllAction;
++ (void)toggleBlockSystemKeyboardAction;
 + (void)toggleVirtualKeyboardAction;
 + (void)virtualKeyPressed:(UIButton *)sender;
 + (void)toggleVirtualKbModeAction;
@@ -92,18 +96,77 @@ static UITextField *gTargetInputField = nil;
 @end
 
 // ============================================================================
-// MARK: - Key Window & Responder Helpers
+// MARK: - iOS System Keyboard Blocker & Key Window Helpers
 // ============================================================================
+static BOOL IsSystemKeyboardObject(id obj) {
+    if (!obj) return NO;
+    NSString *clsName = NSStringFromClass([obj class]);
+    if (!clsName) return NO;
+    return ([clsName containsString:@"RemoteKeyboard"] ||
+            [clsName containsString:@"KeyboardWindow"] ||
+            [clsName containsString:@"InputSetHost"] ||
+            [clsName containsString:@"InputViewController"] ||
+            [clsName containsString:@"InputWindowController"] ||
+            [clsName containsString:@"UIKB"] ||
+            [clsName isEqualToString:@"UIKeyboard"]);
+}
+
+static void SetSystemKeyboardViewState(UIView *view, BOOL blocked) {
+    if (!view || view == gVirtualKeyboardView || [view isDescendantOfView:gVirtualKeyboardView]) return;
+    if (IsSystemKeyboardObject(view)) {
+        view.hidden = blocked;
+        view.alpha = blocked ? 0.0 : 1.0;
+        view.userInteractionEnabled = !blocked;
+    }
+    for (UIView *sub in view.subviews) {
+        SetSystemKeyboardViewState(sub, blocked);
+    }
+}
+
+static void SyncSystemKeyboardBlockState(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *w in ws.windows) {
+                    if (w != gOverlayWindow && ![windows containsObject:w]) {
+                        [windows addObject:w];
+                    }
+                }
+            }
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w != gOverlayWindow && ![windows containsObject:w]) {
+            [windows addObject:w];
+        }
+    }
+#pragma clang diagnostic pop
+
+    for (UIWindow *w in windows) {
+        if (IsSystemKeyboardObject(w)) {
+            w.hidden = gBlockSystemKeyboard;
+            w.alpha = gBlockSystemKeyboard ? 0.0 : 1.0;
+            w.userInteractionEnabled = !gBlockSystemKeyboard;
+        }
+        SetSystemKeyboardViewState(w, gBlockSystemKeyboard);
+    }
+}
+
 static UIWindow *GetTargetKeyWindow(void) {
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if ([scene isKindOfClass:[UIWindowScene class]]) {
                 UIWindowScene *ws = (UIWindowScene *)scene;
                 for (UIWindow *w in ws.windows) {
-                    if (w != gOverlayWindow && !w.isHidden && w.isKeyWindow) return w;
+                    if (w != gOverlayWindow && !IsSystemKeyboardObject(w) && !w.isHidden && w.isKeyWindow) return w;
                 }
                 for (UIWindow *w in ws.windows) {
-                    if (w != gOverlayWindow && !w.isHidden) return w;
+                    if (w != gOverlayWindow && !IsSystemKeyboardObject(w) && !w.isHidden) return w;
                 }
             }
         }
@@ -111,9 +174,9 @@ static UIWindow *GetTargetKeyWindow(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIWindow *kw = [UIApplication sharedApplication].keyWindow;
-    if (kw && kw != gOverlayWindow) return kw;
+    if (kw && kw != gOverlayWindow && !IsSystemKeyboardObject(kw)) return kw;
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (w != gOverlayWindow && !w.isHidden) return w;
+        if (w != gOverlayWindow && !IsSystemKeyboardObject(w) && !w.isHidden) return w;
     }
 #pragma clang diagnostic pop
     return nil;
@@ -129,6 +192,9 @@ static void EnsureOverlayTop(void) {
     }
     gOverlayWindow.windowLevel = 10000000.0;
     gOverlayWindow.hidden = NO;
+    if (gBlockSystemKeyboard) {
+        SyncSystemKeyboardBlockState();
+    }
 }
 
 static void ShowTapPulseAtPoint(CGPoint point) {
@@ -170,7 +236,7 @@ static UIResponder *FindActiveTextInputResponder(void) {
             if ([scene isKindOfClass:[UIWindowScene class]]) {
                 UIWindowScene *ws = (UIWindowScene *)scene;
                 for (UIWindow *w in ws.windows) {
-                    if (w != gOverlayWindow) {
+                    if (w != gOverlayWindow && !IsSystemKeyboardObject(w)) {
                         UIResponder *r = FindFirstResponderInView(w);
                         if (r && [r conformsToProtocol:@protocol(UIKeyInput)]) return r;
                     }
@@ -645,7 +711,7 @@ static void BuildMenuViewIfNeeded(void) {
 
     CGRect b = root.bounds;
     CGFloat w = MIN(310.0, b.size.width - 20.0);
-    CGFloat h = 285.0;
+    CGFloat h = 324.0;
     CGFloat x = (b.size.width - w) * 0.5;
     CGFloat y = 70.0;
 
@@ -780,20 +846,28 @@ static void BuildMenuViewIfNeeded(void) {
     [resetBtn addTarget:[AutoClickMultiUI class] action:@selector(resetAllAction) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:resetBtn];
 
-    UIButton *kbBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    kbBtn.frame = CGRectMake(14, 204, w - 28, 36);
-    [kbBtn setTitle:@"BÀN PHÍM GIẢ LẬP (HIỆN / ẨN)" forState:UIControlStateNormal];
-    [kbBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    kbBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
-    kbBtn.backgroundColor = [UIColor systemTealColor];
-    kbBtn.layer.cornerRadius = 8.0;
-    [kbBtn addTarget:[AutoClickMultiUI class] action:@selector(toggleVirtualKeyboardAction) forControlEvents:UIControlEventTouchUpInside];
-    [gMenuView addSubview:kbBtn];
+    CGFloat toggleW = (w - 28.0 - 8.0) * 0.5;
+    gBlockRealKbBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gBlockRealKbBtn.frame = CGRectMake(14, 204, toggleW, 36);
+    [gBlockRealKbBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    gBlockRealKbBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    gBlockRealKbBtn.layer.cornerRadius = 8.0;
+    [gBlockRealKbBtn addTarget:[AutoClickMultiUI class] action:@selector(toggleBlockSystemKeyboardAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:gBlockRealKbBtn];
 
-    UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 246, w - 24, 30)];
-    hintLbl.text = @"Chạm số nút để chọn giây • Kéo số nút để dời";
+    gVirtualKbBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gVirtualKbBtn.frame = CGRectMake(22 + toggleW, 204, toggleW, 36);
+    [gVirtualKbBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    gVirtualKbBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    gVirtualKbBtn.layer.cornerRadius = 8.0;
+    [gVirtualKbBtn addTarget:[AutoClickMultiUI class] action:@selector(toggleVirtualKeyboardAction) forControlEvents:UIControlEventTouchUpInside];
+    [gMenuView addSubview:gVirtualKbBtn];
+
+    UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 248, w - 24, 66)];
+    hintLbl.text = @"• Bấm DỪNG sẽ đặt lại về vòng tròn #1\n• Chặn phím thật iOS: ON chặn / OFF hiển thị bình thường";
     hintLbl.textColor = [UIColor lightGrayColor];
     hintLbl.font = [UIFont systemFontOfSize:11.0];
+    hintLbl.numberOfLines = 2;
     hintLbl.textAlignment = NSTextAlignmentCenter;
     [gMenuView addSubview:hintLbl];
 
@@ -1004,6 +1078,7 @@ static void CreateOverlayWindow(void) {
         gIsRunning = YES;
         gIsPaused = NO;
         gCurrentStepIndex = 0;
+        gSelectedNodeIndex = 0;
         UpdateNodeVisuals();
         [self refreshMenuUI];
         ScheduleNextNodeStep();
@@ -1024,6 +1099,7 @@ static void CreateOverlayWindow(void) {
     gIsRunning = NO;
     gIsPaused = NO;
     gCurrentStepIndex = 0;
+    gSelectedNodeIndex = (gNodes.count > 0) ? 0 : -1;
     CancelPendingStep();
     UpdateNodeVisuals();
     [self refreshMenuUI];
@@ -1035,6 +1111,13 @@ static void CreateOverlayWindow(void) {
     gCurrentStepIndex = 0;
     CancelPendingStep();
     SetupDefaultNodes();
+    [self refreshMenuUI];
+}
+
++ (void)toggleBlockSystemKeyboardAction {
+    gBlockSystemKeyboard = !gBlockSystemKeyboard;
+    SyncSystemKeyboardBlockState();
+    EnsureOverlayTop();
     [self refreshMenuUI];
 }
 
@@ -1053,6 +1136,7 @@ static void CreateOverlayWindow(void) {
         }
     }
     EnsureOverlayTop();
+    [self refreshMenuUI];
 }
 
 + (void)virtualKeyPressed:(UIButton *)sender {
@@ -1108,12 +1192,33 @@ static void CreateOverlayWindow(void) {
         [gPlayPauseBtn setTitle:@"NGƯNG" forState:UIControlStateNormal];
         gPlayPauseBtn.backgroundColor = [UIColor systemOrangeColor];
     }
+
+    if (gBlockRealKbBtn) {
+        if (gBlockSystemKeyboard) {
+            [gBlockRealKbBtn setTitle:@"CHẶN PHÍM THẬT: ON" forState:UIControlStateNormal];
+            gBlockRealKbBtn.backgroundColor = [UIColor systemOrangeColor];
+        } else {
+            [gBlockRealKbBtn setTitle:@"CHẶN PHÍM THẬT: OFF" forState:UIControlStateNormal];
+            gBlockRealKbBtn.backgroundColor = [UIColor darkGrayColor];
+        }
+    }
+
+    if (gVirtualKbBtn) {
+        BOOL vKbVisible = (gVirtualKeyboardView && !gVirtualKeyboardView.hidden);
+        if (vKbVisible) {
+            [gVirtualKbBtn setTitle:@"PHÍM ẢO: ON" forState:UIControlStateNormal];
+            gVirtualKbBtn.backgroundColor = [UIColor systemTealColor];
+        } else {
+            [gVirtualKbBtn setTitle:@"PHÍM ẢO: OFF" forState:UIControlStateNormal];
+            gVirtualKbBtn.backgroundColor = [UIColor darkGrayColor];
+        }
+    }
 }
 
 @end
 
 // ============================================================
-// MARK: - Safe Method Swizzling for -[UIWindow makeKeyAndVisible]
+// MARK: - Safe Method Swizzling for -[UIWindow makeKeyAndVisible] & Keyboard Windows
 // ============================================================
 static void SwizzleWindowMakeKeyAndVisible(void) {
     static dispatch_once_t onceToken;
@@ -1128,8 +1233,16 @@ static void SwizzleWindowMakeKeyAndVisible(void) {
         MakeKeyVisibleIMP origFunc = (MakeKeyVisibleIMP)originalIMP;
 
         IMP newIMP = imp_implementationWithBlock(^(UIWindow *selfObj) {
+            if (gBlockSystemKeyboard && IsSystemKeyboardObject(selfObj)) {
+                selfObj.hidden = YES;
+                selfObj.alpha = 0.0;
+                selfObj.userInteractionEnabled = NO;
+                SyncSystemKeyboardBlockState();
+                return;
+            }
+
             origFunc(selfObj, sel);
-            if (!gOverlayWindow && selfObj != gOverlayWindow) {
+            if (!gOverlayWindow && selfObj != gOverlayWindow && !IsSystemKeyboardObject(selfObj)) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     CreateOverlayWindow();
@@ -1146,9 +1259,9 @@ static void SwizzleWindowMakeKeyAndVisible(void) {
     });
 }
 
-// ============================================================
+// ============================================================================
 // MARK: - Constructor Entry Point
-// ============================================================
+// ============================================================================
 __attribute__((constructor))
 static void AutoClickMultiDylibInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
