@@ -14,7 +14,7 @@ static const void *kHasSavedInputViewKey = &kHasSavedInputViewKey;
 @interface ACClickNode : NSObject
 @property (nonatomic, assign) NSInteger index;      // 1..20
 @property (nonatomic, assign) CGPoint position;     // vị trí tâm nút trong overlay
-@property (nonatomic, assign) float delaySeconds;   // số giây riêng của nút này (0.001..10.0)
+@property (nonatomic, assign) float delaySeconds;   // số giây riêng của nút này (0.0001..10.0)
 @property (nonatomic, strong) UIView *badgeView;    // view nút tròn hiển thị số thứ tự
 @property (nonatomic, strong) UILabel *numLabel;    // số thứ tự trên nút
 @end
@@ -282,8 +282,13 @@ static void EnsureOverlayTop(void) {
 }
 
 static void ShowTapPulseAtPoint(CGPoint point) {
+    if (gNodes.count > 0) {
+        NSInteger idx = gCurrentStepIndex % (NSInteger)gNodes.count;
+        if (gNodes[idx].delaySeconds <= 0.001f) return;
+    }
+
     NSTimeInterval now = CACurrentMediaTime();
-    if (now - gLastPulseTime < 0.06) return;
+    if (now - gLastPulseTime < 0.08) return;
     gLastPulseTime = now;
 
     if (!gOverlayWindow || !gOverlayWindow.rootViewController) return;
@@ -294,8 +299,8 @@ static void ShowTapPulseAtPoint(CGPoint point) {
     pulse.userInteractionEnabled = NO;
     [root addSubview:pulse];
 
-    [UIView animateWithDuration:0.16 animations:^{
-        pulse.layer.transform = CATransform3DMakeScale(1.5, 1.5, 1.0);
+    [UIView animateWithDuration:0.14 animations:^{
+        pulse.layer.transform = CATransform3DMakeScale(1.45, 1.45, 1.0);
         pulse.alpha = 0.0;
     } completion:^(BOOL finished) {
         pulse.layer.transform = CATransform3DIdentity;
@@ -586,7 +591,7 @@ static BOOL TrySimulateIOHIDTap(CGPoint point) {
     gSetInt(finger, 4, 1);
     gDispatchEvent(gHIDClient, digitizer);
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.005 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.001 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         gSetInt(finger, 3, 0);
         gDispatchEvent(gHIDClient, digitizer);
@@ -942,7 +947,7 @@ static void ScheduleNextNodeStep(void) {
     }
 
     ACClickNode *node = gNodes[gCurrentStepIndex];
-    float waitSec = MAX(0.001f, node.delaySeconds);
+    float waitSec = MAX(0.0001f, node.delaySeconds);
 
     __block dispatch_block_t block = dispatch_block_create(0, ^{
         if (!gIsRunning || gIsPaused || gNodes.count == 0) return;
@@ -956,7 +961,7 @@ static void ScheduleNextNodeStep(void) {
     });
 
     gPendingStepBlock = block;
-    if (waitSec <= 0.002f) {
+    if (waitSec <= 0.0005f) {
         dispatch_async(dispatch_get_main_queue(), block);
     } else {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitSec * NSEC_PER_SEC)),
@@ -1023,7 +1028,7 @@ static void BuildMenuViewIfNeeded(void) {
     UIView *root = gOverlayWindow.rootViewController.view;
 
     CGRect b = root.bounds;
-    CGFloat w = MIN(310.0, b.size.width - 20.0);
+    CGFloat w = MIN(314.0, b.size.width - 20.0);
     CGFloat h = 324.0;
     CGFloat x = (b.size.width - w) * 0.5;
     CGFloat y = 70.0;
@@ -1087,40 +1092,40 @@ static void BuildMenuViewIfNeeded(void) {
     [plusBtn addTarget:[AutoClickMultiUI class] action:@selector(addNodeAction) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:plusBtn];
 
-    gSelectedLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 86, 118, 22)];
+    gSelectedLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 86, 114, 22)];
     gSelectedLabel.textColor = [UIColor orangeColor];
     gSelectedLabel.font = [UIFont boldSystemFontOfSize:13.0];
     [gMenuView addSubview:gSelectedLabel];
 
-    gDelayValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(132, 86, w - 146, 22)];
+    gDelayValueLabel = [[UILabel alloc] initWithFrame:CGRectMake(128, 86, w - 142, 22)];
     gDelayValueLabel.textColor = [UIColor whiteColor];
-    gDelayValueLabel.font = [UIFont boldSystemFontOfSize:12.5];
+    gDelayValueLabel.font = [UIFont boldSystemFontOfSize:12.0];
     gDelayValueLabel.textAlignment = NSTextAlignmentRight;
     [gMenuView addSubview:gDelayValueLabel];
 
     UIButton *subSecBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    subSecBtn.frame = CGRectMake(14, 114, 50, 30);
+    subSecBtn.frame = CGRectMake(14, 114, 56, 30);
     subSecBtn.tag = -1;
-    [subSecBtn setTitle:@"-0.001" forState:UIControlStateNormal];
+    [subSecBtn setTitle:@"-0.0001" forState:UIControlStateNormal];
     [subSecBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    subSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.0];
+    subSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:9.5];
     subSecBtn.backgroundColor = [UIColor darkGrayColor];
     subSecBtn.layer.cornerRadius = 6.0;
     [subSecBtn addTarget:[AutoClickMultiUI class] action:@selector(stepDelayAction:) forControlEvents:UIControlEventTouchUpInside];
     [gMenuView addSubview:subSecBtn];
 
-    gDelaySlider = [[UISlider alloc] initWithFrame:CGRectMake(68, 114, w - 136, 30)];
-    gDelaySlider.minimumValue = 0.001f;
+    gDelaySlider = [[UISlider alloc] initWithFrame:CGRectMake(74, 114, w - 148, 30)];
+    gDelaySlider.minimumValue = 0.0001f;
     gDelaySlider.maximumValue = 10.0f;
     [gDelaySlider addTarget:[AutoClickMultiUI class] action:@selector(delaySliderChanged:) forControlEvents:UIControlEventValueChanged];
     [gMenuView addSubview:gDelaySlider];
 
     UIButton *addSecBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    addSecBtn.frame = CGRectMake(w - 64, 114, 50, 30);
+    addSecBtn.frame = CGRectMake(w - 70, 114, 56, 30);
     addSecBtn.tag = 1;
-    [addSecBtn setTitle:@"+0.001" forState:UIControlStateNormal];
+    [addSecBtn setTitle:@"+0.0001" forState:UIControlStateNormal];
     [addSecBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    addSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.0];
+    addSecBtn.titleLabel.font = [UIFont boldSystemFontOfSize:9.5];
     addSecBtn.backgroundColor = [UIColor darkGrayColor];
     addSecBtn.layer.cornerRadius = 6.0;
     [addSecBtn addTarget:[AutoClickMultiUI class] action:@selector(stepDelayAction:) forControlEvents:UIControlEventTouchUpInside];
@@ -1177,7 +1182,7 @@ static void BuildMenuViewIfNeeded(void) {
     [gMenuView addSubview:gVirtualKbBtn];
 
     UILabel *hintLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 248, w - 24, 66)];
-    hintLbl.text = @"• Delay mỗi nút: 0.001s - 10.000s • DỪNG luôn về #1\n• Bàn phím ảo cỡ chuẩn iOS + Tiếng Việt + Nút GỬI";
+    hintLbl.text = @"• Delay mỗi nút: 0.0001s - 10.0000s • DỪNG luôn về #1\n• Bàn phím ảo cỡ chuẩn iOS + Tiếng Việt + Nút GỬI";
     hintLbl.textColor = [UIColor lightGrayColor];
     hintLbl.font = [UIFont systemFontOfSize:11.0];
     hintLbl.numberOfLines = 2;
@@ -1339,7 +1344,7 @@ static void CreateOverlayWindow(void) {
     CGPoint pos = CGPointMake(MIN(b.size.width - 40.0, b.size.width * 0.5 + offset),
                               MIN(b.size.height - 80.0, b.size.height * 0.35 + offset));
 
-    float defaultDelay = 0.001f;
+    float defaultDelay = 0.0001f;
     if (gSelectedNodeIndex >= 0 && gSelectedNodeIndex < (NSInteger)gNodes.count) {
         defaultDelay = gNodes[gSelectedNodeIndex].delaySeconds;
     }
@@ -1376,18 +1381,18 @@ static void CreateOverlayWindow(void) {
 
 + (void)stepDelayAction:(UIButton *)sender {
     if (gNodes.count == 0 || gSelectedNodeIndex < 0 || gSelectedNodeIndex >= (NSInteger)gNodes.count) return;
-    float delta = (sender.tag > 0) ? 0.001f : -0.001f;
+    float delta = (sender.tag > 0) ? 0.0001f : -0.0001f;
     float val = gNodes[gSelectedNodeIndex].delaySeconds + delta;
-    val = roundf(val * 1000.0f) / 1000.0f;
-    val = MIN(10.0f, MAX(0.001f, val));
+    val = roundf(val * 10000.0f) / 10000.0f;
+    val = MIN(10.0f, MAX(0.0001f, val));
     gNodes[gSelectedNodeIndex].delaySeconds = val;
     [self refreshMenuUI];
 }
 
 + (void)delaySliderChanged:(UISlider *)s {
     if (gNodes.count == 0 || gSelectedNodeIndex < 0 || gSelectedNodeIndex >= (NSInteger)gNodes.count) return;
-    float val = roundf(s.value * 1000.0f) / 1000.0f;
-    val = MIN(10.0f, MAX(0.001f, val));
+    float val = roundf(s.value * 10000.0f) / 10000.0f;
+    val = MIN(10.0f, MAX(0.0001f, val));
     gNodes[gSelectedNodeIndex].delaySeconds = val;
     [self refreshMenuUI];
 }
@@ -1529,7 +1534,7 @@ static void CreateOverlayWindow(void) {
     if (gNodes.count > 0 && gSelectedNodeIndex >= 0 && gSelectedNodeIndex < (NSInteger)gNodes.count) {
         ACClickNode *sel = gNodes[gSelectedNodeIndex];
         gSelectedLabel.text = [NSString stringWithFormat:@"Đang chọn: #%ld", (long)sel.index];
-        gDelayValueLabel.text = [NSString stringWithFormat:@"Giây: %.3fs", sel.delaySeconds];
+        gDelayValueLabel.text = [NSString stringWithFormat:@"Giây: %.4fs", sel.delaySeconds];
         gDelaySlider.value = sel.delaySeconds;
         gDelaySlider.enabled = YES;
     } else {
