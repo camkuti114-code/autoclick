@@ -1,13 +1,12 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
-#import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 
 // ==========================================
 // 1. Cấu hình & Lưu trữ (NSUserDefaults)
 // ==========================================
-static NSString * const kZHEnabledKey      = @"ZH_enabled";
-static NSString * const kZHHeartCountKey   = @"ZH_heartCount";
+static NSString * const kZHEnabledKey    = @"ZH_enabled";
+static NSString * const kZHHeartCountKey = @"ZH_heartCount";
 
 static UIView *zh_menuCardView = nil;
 static UIButton *zh_floatingBtn = nil;
@@ -16,7 +15,7 @@ static UILabel *zh_liveInfoLabel = nil;
 
 static NSInteger zh_getHeartPerTap(void) {
     NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:kZHHeartCountKey];
-    return v > 0 ? v : 100; // Mặc định 1 nhấp = 100 tim
+    return v > 0 ? v : 100;
 }
 
 static void zh_setHeartPerTap(NSInteger count) {
@@ -128,7 +127,7 @@ static UIWindow *zh_activeWindow(void) {
     zh_menuCardView = nil;
 
     CGFloat cardW = MIN(310.0, host.bounds.size.width - 32.0);
-    CGFloat cardH = 290.0;
+    CGFloat cardH = 292.0;
     CGFloat startX = (host.bounds.size.width - cardW) * 0.5;
     CGFloat startY = 130.0;
 
@@ -142,20 +141,19 @@ static UIWindow *zh_activeWindow(void) {
     card.layer.shadowRadius = 12.0;
     card.layer.shadowOffset = CGSizeMake(0, 6);
 
-    // Thanh tiêu đề (kéo chỗ này để di chuyển menu)
-    UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, 44)];
+    // Thanh tiêu đề kéo di chuyển menu
+    UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, 46)];
     dragBar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
     dragBar.layer.cornerRadius = 16.0;
     dragBar.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, cardW - 84, 44)];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, cardW - 84, 46)];
     title.text = @"❤️ Tim / Lần Nhấp (Kéo tôi)";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:15];
     [dragBar addSubview:title];
 
-    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 62, 6, 51, 31)];
-    sw.transform = CGAffineTransformMakeScale(0.85, 0.85);
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(cardW - 65, 7, 51, 31)];
     sw.on = zh_isEnabled();
     [sw addTarget:self action:@selector(switchToggled:) forControlEvents:UIControlEventValueChanged];
     [dragBar addSubview:sw];
@@ -165,7 +163,7 @@ static UIWindow *zh_activeWindow(void) {
     [card addSubview:dragBar];
 
     // Ô nhập số tim cho 1 lần nhấp
-    UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(16, 56, cardW - 32, 44)];
+    UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(16, 58, cardW - 32, 44)];
     tf.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
     tf.textColor = [UIColor whiteColor];
     tf.placeholder = @"Nhập số tim (vd: 100)";
@@ -180,14 +178,14 @@ static UIWindow *zh_activeWindow(void) {
     [card addSubview:tf];
     zh_liveCountField = tf;
 
-    // Nút chọn nhanh số tim
+    // Nút chọn nhanh
     NSArray<NSNumber *> *presets = @[@100, @500, @1000, @5000];
     CGFloat gap = 8.0;
     CGFloat pBtnW = (cardW - 32.0 - gap * (presets.count - 1)) / presets.count;
     for (NSUInteger i = 0; i < presets.count; i++) {
         NSInteger val = presets[i].integerValue;
         UIButton *pb = [UIButton buttonWithType:UIButtonTypeSystem];
-        pb.frame = CGRectMake(16 + i * (pBtnW + gap), 110, pBtnW, 32);
+        pb.frame = CGRectMake(16 + i * (pBtnW + gap), 112, pBtnW, 32);
         pb.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.09];
         [pb setTitle:[NSString stringWithFormat:@"%ld", (long)val] forState:UIControlStateNormal];
         [pb setTitleColor:[UIColor systemTealColor] forState:UIControlStateNormal];
@@ -199,7 +197,7 @@ static UIWindow *zh_activeWindow(void) {
     }
 
     // Dòng trạng thái
-    UILabel *info = [[UILabel alloc] initWithFrame:CGRectMake(16, 150, cardW - 32, 24)];
+    UILabel *info = [[UILabel alloc] initWithFrame:CGRectMake(16, 152, cardW - 32, 24)];
     info.textAlignment = NSTextAlignmentCenter;
     info.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     [card addSubview:info];
@@ -208,7 +206,7 @@ static UIWindow *zh_activeWindow(void) {
 
     // Nút Lưu
     UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    saveBtn.frame = CGRectMake(16, 184, cardW - 32, 42);
+    saveBtn.frame = CGRectMake(16, 186, cardW - 32, 42);
     saveBtn.backgroundColor = [UIColor systemBlueColor];
     [saveBtn setTitle:@"💾 Lưu số tim" forState:UIControlStateNormal];
     [saveBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -219,7 +217,7 @@ static UIWindow *zh_activeWindow(void) {
 
     // Nút Ẩn menu
     UIButton *hideBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    hideBtn.frame = CGRectMake(16, 234, cardW - 32, 38);
+    hideBtn.frame = CGRectMake(16, 236, cardW - 32, 38);
     hideBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
     [hideBtn setTitle:@"Ẩn menu" forState:UIControlStateNormal];
     [hideBtn setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
@@ -265,8 +263,13 @@ static UIWindow *zh_activeWindow(void) {
     CGFloat halfW = card.bounds.size.width * 0.5;
     CGFloat halfH = card.bounds.size.height * 0.5;
 
-    CGFloat nx = MAX(halfW + 6.0, MIN(superview.bounds.size.width - halfW - 6.0, card.center.x + delta.x));
-    CGFloat ny = MAX(halfH + 36.0, MIN(superview.bounds.size.height - halfH - 36.0, card.center.y + delta.y));
+    CGFloat nx = card.center.x + delta.x;
+    CGFloat ny = card.center.y + delta.y;
+
+    if (nx < halfW + 6.0) nx = halfW + 6.0;
+    if (nx > superview.bounds.size.width - halfW - 6.0) nx = superview.bounds.size.width - halfW - 6.0;
+    if (ny < halfH + 36.0) ny = halfH + 36.0;
+    if (ny > superview.bounds.size.height - halfH - 36.0) ny = superview.bounds.size.height - halfH - 36.0;
 
     card.center = CGPointMake(nx, ny);
     [pan setTranslation:CGPointMake(0.0, 0.0) inView:superview];
@@ -281,8 +284,13 @@ static UIWindow *zh_activeWindow(void) {
     CGFloat halfW = btn.bounds.size.width * 0.5;
     CGFloat halfH = btn.bounds.size.height * 0.5;
 
-    CGFloat nx = MAX(halfW + 6.0, MIN(superview.bounds.size.width - halfW - 6.0, btn.center.x + delta.x));
-    CGFloat ny = MAX(halfH + 36.0, MIN(superview.bounds.size.height - halfH - 36.0, btn.center.y + delta.y));
+    CGFloat nx = btn.center.x + delta.x;
+    CGFloat ny = btn.center.y + delta.y;
+
+    if (nx < halfW + 6.0) nx = halfW + 6.0;
+    if (nx > superview.bounds.size.width - halfW - 6.0) nx = superview.bounds.size.width - halfW - 6.0;
+    if (ny < halfH + 36.0) ny = halfH + 36.0;
+    if (ny > superview.bounds.size.height - halfH - 36.0) ny = superview.bounds.size.height - halfH - 36.0;
 
     btn.center = CGPointMake(nx, ny);
     [pan setTranslation:CGPointMake(0.0, 0.0) inView:superview];
@@ -347,7 +355,6 @@ static void zh_ensureFloatingButtonNow(void) {
 }
 
 static void zh_startOverlayWatcher(void) {
-    // Thử gắn ngay và kiểm tra lại mỗi 2 giây trong 60 giây đầu để không bị mất khi Zalo đổi scene/window
     zh_ensureFloatingButtonNow();
 
     __block int ticks = 0;
