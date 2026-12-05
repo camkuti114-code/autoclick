@@ -85,7 +85,7 @@ static UITextField *gDummyKeyboardField = nil;
 @end
 
 // ============================================================================
-// MARK: - Key Window & Keyboard Window Helpers
+// MARK: - Key Window & Top Layer Helpers
 // ============================================================================
 static UIWindow *GetTargetKeyWindow(void) {
     if (@available(iOS 13.0, *)) {
@@ -112,31 +112,6 @@ static UIWindow *GetTargetKeyWindow(void) {
     return nil;
 }
 
-static CGFloat GetMaxOtherWindowLevel(void) {
-    CGFloat maxLevel = UIWindowLevelAlert + 200.0;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]]) {
-                UIWindowScene *ws = (UIWindowScene *)scene;
-                for (UIWindow *w in ws.windows) {
-                    if (w != gOverlayWindow && !w.isHidden && w.windowLevel > maxLevel) {
-                        maxLevel = w.windowLevel;
-                    }
-                }
-            }
-        }
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (w != gOverlayWindow && !w.isHidden && w.windowLevel > maxLevel) {
-            maxLevel = w.windowLevel;
-        }
-    }
-#pragma clang diagnostic pop
-    return maxLevel + 50.0;
-}
-
 static void EnsureOverlayOnTopOfKeyboard(void) {
     if (!gOverlayWindow) return;
     UIWindow *keyWindow = GetTargetKeyWindow();
@@ -145,49 +120,16 @@ static void EnsureOverlayOnTopOfKeyboard(void) {
             gOverlayWindow.windowScene = keyWindow.windowScene;
         }
     }
-    CGFloat topLevel = GetMaxOtherWindowLevel();
-    if (gOverlayWindow.windowLevel < topLevel) {
-        gOverlayWindow.windowLevel = topLevel;
-    }
+    // Mức cao vượt bàn phím hệ thống trong tiến trình app
+    gOverlayWindow.windowLevel = 10000000.0;
     gOverlayWindow.hidden = NO;
     if (gOverlayWindow.rootViewController && gOverlayWindow.rootViewController.view) {
         [gOverlayWindow.rootViewController.view.superview bringSubviewToFront:gOverlayWindow.rootViewController.view];
     }
 }
 
-static UIResponder *FindFirstResponderInView(UIView *view) {
-    if (view.isFirstResponder) return view;
-    for (UIView *sub in view.subviews) {
-        UIResponder *r = FindFirstResponderInView(sub);
-        if (r) return r;
-    }
-    return nil;
-}
-
-static UIResponder *FindActiveFirstResponder(void) {
-    UIWindow *kw = GetTargetKeyWindow();
-    if (kw) {
-        UIResponder *r = FindFirstResponderInView(kw);
-        if (r) return r;
-    }
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]]) {
-                UIWindowScene *ws = (UIWindowScene *)scene;
-                for (UIWindow *w in ws.windows) {
-                    if (w != gOverlayWindow) {
-                        UIResponder *r = FindFirstResponderInView(w);
-                        if (r) return r;
-                    }
-                }
-            }
-        }
-    }
-    return nil;
-}
-
 // ============================================================================
-// MARK: - Touch Simulation + Keyboard Typing Support
+// MARK: - Touch Simulation (Giữ đúng cách click của bản chạy được)
 // ============================================================================
 typedef void *(*IOHIDCreateDigitizerFunc)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
                                            double, double, double, double, double,
@@ -226,22 +168,22 @@ static void InitIOHIDIfNeeded(void) {
     });
 }
 
-static void TrySimulateIOHIDTap(CGPoint point) {
+static BOOL TrySimulateIOHIDTap(CGPoint point) {
     InitIOHIDIfNeeded();
     if (!gCreateDigitizer || !gCreateFinger || !gSetInt || !gAppendEvent || !gHIDClient || !gDispatchEvent) {
-        return;
+        return NO;
     }
 
     uint64_t ts = mach_absolute_time();
     void *digitizer = gCreateDigitizer(kCFAllocatorDefault, ts, 3, 0, 0,
                                        point.x, point.y, 0, 0, 0, 0, 0, 0);
-    if (!digitizer) return;
+    if (!digitizer) return NO;
 
     void *finger = gCreateFinger(kCFAllocatorDefault, ts, 1, 1, 0,
                                  point.x, point.y, 0, 0, 0);
     if (!finger) {
         CFRelease(digitizer);
-        return;
+        return NO;
     }
 
     gAppendEvent(digitizer, finger);
@@ -256,89 +198,43 @@ static void TrySimulateIOHIDTap(CGPoint point) {
         CFRelease(finger);
         CFRelease(digitizer);
     });
-}
 
-static BOOL TryTriggerKeyViewOnKeyboardWindows(CGPoint point) {
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]]) {
-                UIWindowScene *ws = (UIWindowScene *)scene;
-                for (UIWindow *w in ws.windows) {
-                    if (w == gOverlayWindow || w.isHidden) continue;
-                    NSString *clsName = NSStringFromClass([w class]);
-                    if ([clsName containsString:@"Keyboard"] || [clsName containsString:@"RemoteKeyboard"] || w.windowLevel > UIWindowLevelNormal) {
-                        CGPoint pt = [w convertPoint:point fromView:nil];
-                        UIView *hit = [w hitTest:pt withEvent:nil];
-                        if (hit) {
-                            UIView *cur = hit;
-                            while (cur) {
-                                if ([cur isKindOfClass:[UIControl class]]) {
-                                    UIControl *ctrl = (UIControl *)cur;
-                                    [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
-                                    [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
-                                    return YES;
-                                }
-                                cur = cur.superview;
-                            }
-                            // Nếu là view phím ảo không kế thừa UIControl, thử gửi ký tự nếu có text
-                            if ([hit isKindOfClass:[UILabel class]]) {
-                                NSString *txt = ((UILabel *)hit).text;
-                                if (txt.length == 1) {
-                                    UIResponder *responder = FindActiveFirstResponder();
-                                    if (responder && responder != gDummyKeyboardField && [responder conformsToProtocol:@protocol(UIKeyInput)]) {
-                                        [(id<UIKeyInput>)responder insertText:txt];
-                                        return YES;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return NO;
-}
-
-static void TriggerViewTapAndKeyboard(UIView *view) {
-    UIView *cur = view;
-    while (cur) {
-        if ([cur isKindOfClass:[UITextField class]] || [cur isKindOfClass:[UITextView class]] || [cur conformsToProtocol:@protocol(UITextInput)]) {
-            if (!cur.isFirstResponder) {
-                [cur becomeFirstResponder];
-            }
-            return;
-        }
-        if ([cur isKindOfClass:[UIControl class]]) {
-            UIControl *ctrl = (UIControl *)cur;
-            [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
-            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
-            return;
-        }
-        for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
-            if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
-                gr.state = UIGestureRecognizerStateRecognized;
-                return;
-            }
-        }
-        cur = cur.superview;
-    }
+    return YES;
 }
 
 static void TapAtPoint(CGPoint point) {
     EnsureOverlayOnTopOfKeyboard();
-    TrySimulateIOHIDTap(point);
-
-    if (TryTriggerKeyViewOnKeyboardWindows(point)) {
-        return;
-    }
-
     UIWindow *window = GetTargetKeyWindow();
     if (!window) return;
+
+    BOOL sentIOHID = TrySimulateIOHIDTap(point);
+
     CGPoint ptInWindow = [window convertPoint:point fromView:nil];
     UIView *hit = [window hitTest:ptInWindow withEvent:nil];
-    if (hit) {
-        TriggerViewTapAndKeyboard(hit);
+
+    // Nếu chạm trúng ô nhập liệu thì bật bàn phím
+    UIView *cur = hit;
+    while (cur) {
+        if ([cur isKindOfClass:[UITextField class]] || [cur isKindOfClass:[UITextView class]]) {
+            if (!cur.isFirstResponder) {
+                [cur becomeFirstResponder];
+            }
+            break;
+        }
+        cur = cur.superview;
+    }
+
+    // Fallback UIControl như bản trước
+    if (!sentIOHID) {
+        UIView *ctrlView = hit;
+        while (ctrlView && ![ctrlView isKindOfClass:[UIControl class]]) {
+            ctrlView = ctrlView.superview;
+        }
+        if ([ctrlView isKindOfClass:[UIControl class]]) {
+            UIControl *ctrl = (UIControl *)ctrlView;
+            [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
+            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+        }
     }
 }
 
@@ -681,7 +577,7 @@ static void CreateOverlayWindow(void) {
             gOverlayWindow.windowScene = keyWindow.windowScene;
         }
     }
-    gOverlayWindow.windowLevel = GetMaxOtherWindowLevel();
+    gOverlayWindow.windowLevel = 10000000.0;
     gOverlayWindow.backgroundColor = [UIColor clearColor];
 
     UIViewController *vc = [[UIViewController alloc] init];
