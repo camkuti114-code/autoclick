@@ -141,9 +141,10 @@ static void ShowTapPulseAtPoint(CGPoint point) {
     [root addSubview:pulse];
 
     [UIView animateWithDuration:0.22 animations:^{
-        pulse.transform = CGAffineTransformMakeScale(1.65, 1.65);
+        pulse.layer.transform = CATransform3DMakeScale(1.65, 1.65, 1.0);
         pulse.alpha = 0.0;
     } completion:^(BOOL finished) {
+        pulse.layer.transform = CATransform3DIdentity;
         [pulse removeFromSuperview];
     }];
 }
@@ -307,7 +308,6 @@ static void FireTapOnViewHierarchy(UIView *hitView) {
         cur = cur.superview;
     }
 
-    // Nếu không phải UIControl / TextInput, thử kích hoạt gesture recognizer (như UITapGestureRecognizer)
     if (!triggeredControlOrInput) {
         UIView *gCur = hitView;
         while (gCur) {
@@ -326,7 +326,6 @@ static void TapAtPoint(CGPoint point) {
     EnsureOverlayTop();
     ShowTapPulseAtPoint(point);
 
-    // 1. Nếu chạm trúng phím / nút trên bàn phím giả lập
     if (gVirtualKeyboardView && !gVirtualKeyboardView.hidden && gOverlayWindow) {
         CGPoint ptInKb = [gOverlayWindow convertPoint:point toView:gVirtualKeyboardView];
         UIView *kbHit = [gVirtualKeyboardView hitTest:ptInKb withEvent:nil];
@@ -351,7 +350,6 @@ static void TapAtPoint(CGPoint point) {
 
     TrySimulateIOHIDTap(point);
 
-    // 2. Luôn chạy fallback trên view hierarchy để nhấp được mọi control / ô nhập / gesture tại mọi vị trí
     CGPoint ptInWindow = [window convertPoint:point fromView:nil];
     UIView *hit = [window hitTest:ptInWindow withEvent:nil];
     if (hit) {
