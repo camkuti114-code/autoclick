@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -57,7 +58,6 @@ static void zh_setEnabled(BOOL enabled) {
     CGFloat pad = 24.0;
     CGFloat contentW = w - pad * 2;
 
-    // Tiêu đề
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, 70, contentW, 36)];
     titleLabel.text = @"❤️ Zalo Heart Menu";
     titleLabel.textColor = [UIColor whiteColor];
@@ -65,7 +65,6 @@ static void zh_setEnabled(BOOL enabled) {
     titleLabel.textAlignment = NSTextAlignmentCenter;
     [self.view addSubview:titleLabel];
 
-    // Dòng bật/tắt tweak
     UILabel *switchTitle = [[UILabel alloc] initWithFrame:CGRectMake(pad, 130, contentW - 70, 34)];
     switchTitle.text = @"Bật chỉnh số tim:";
     switchTitle.textColor = [UIColor colorWithWhite:0.9 alpha:1.0];
@@ -77,14 +76,12 @@ static void zh_setEnabled(BOOL enabled) {
     [self.enableSwitch addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
     [self.view addSubview:self.enableSwitch];
 
-    // Nhãn nhập số tim
     UILabel *countLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, 185, contentW, 28)];
     countLabel.text = @"Số tim mỗi tin nhắn (1 - 100.000):";
     countLabel.textColor = [UIColor lightGrayColor];
     countLabel.font = [UIFont systemFontOfSize:15];
     [self.view addSubview:countLabel];
 
-    // Ô nhập số tim
     self.countField = [[UITextField alloc] initWithFrame:CGRectMake(pad, 222, contentW, 52)];
     self.countField.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1.0];
     self.countField.textColor = [UIColor whiteColor];
@@ -98,7 +95,6 @@ static void zh_setEnabled(BOOL enabled) {
     self.countField.delegate = self;
     [self.view addSubview:self.countField];
 
-    // Nút chọn nhanh preset
     NSArray<NSNumber *> *presets = @[@100, @999, @5000, @99999];
     CGFloat spacing = 10.0;
     CGFloat btnW = (contentW - spacing * (presets.count - 1)) / presets.count;
@@ -117,14 +113,12 @@ static void zh_setEnabled(BOOL enabled) {
         [self.view addSubview:pBtn];
     }
 
-    // Trạng thái hiện tại
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, 338, contentW, 24)];
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
     self.statusLabel.font = [UIFont systemFontOfSize:14];
     [self zh_refreshStatusLabel];
     [self.view addSubview:self.statusLabel];
 
-    // Nút Lưu
     UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     saveBtn.frame = CGRectMake(pad, 380, contentW, 50);
     saveBtn.backgroundColor = [UIColor systemBlueColor];
@@ -135,7 +129,6 @@ static void zh_setEnabled(BOOL enabled) {
     [saveBtn addTarget:self action:@selector(saveTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:saveBtn];
 
-    // Nút Đóng
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     closeBtn.frame = CGRectMake(pad, 444, contentW, 50);
     closeBtn.backgroundColor = [UIColor colorWithWhite:0.26 alpha:1.0];
@@ -146,7 +139,6 @@ static void zh_setEnabled(BOOL enabled) {
     [closeBtn addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:closeBtn];
 
-    // Chạm nền để ẩn bàn phím
     UITapGestureRecognizer *tapBg = [[UITapGestureRecognizer alloc] initWithTarget:self.view action:@selector(endEditing:)];
     tapBg.cancelsTouchesInView = NO;
     [self.view addGestureRecognizer:tapBg];
@@ -258,7 +250,7 @@ static void zh_showMenu(void) {
     newY = MAX(halfH + 44.0, MIN(superview.bounds.size.height - halfH - 44.0, newY));
 
     self.center = CGPointMake(newX, newY);
-    [pan setTranslation:CGPointZero inView:superview];
+    [pan setTranslation:CGPointMake(0.0, 0.0) inView:superview];
 }
 
 @end
@@ -340,11 +332,6 @@ static BOOL zh_swizzled_didFinishLaunching(UIApplication *self, SEL _cmd, UIAppl
     return result;
 }
 
-/*
- * Hướng dẫn gắn hook đúng class/method reaction của Zalo:
- * Khi bạn dump/tìm được tên Class và Selector xử lý reaction trên phiên bản Zalo mục tiêu,
- * hãy thay thế ví dụ dưới đây bằng class và selector thực tế.
- */
 static NSInteger (*zh_orig_reactionCount)(id, SEL) = NULL;
 
 static NSInteger zh_swizzled_reactionCount(id self, SEL _cmd) {
@@ -355,14 +342,6 @@ static NSInteger zh_swizzled_reactionCount(id self, SEL _cmd) {
 }
 
 static void zh_installReactionHooks(void) {
-    // Ví dụ minh họa (chỉ chạy nếu class/selector tồn tại ở runtime):
-    // Class reactionCls = NSClassFromString(@"TenClassReactionCuaZalo");
-    // SEL targetSel = @selector(tenMethodTraVeSoLuongReaction);
-    // Method m = class_getInstanceMethod(reactionCls, targetSel);
-    // if (m) {
-    //     zh_orig_reactionCount = (NSInteger (*)(id, SEL))method_getImplementation(m);
-    //     method_setImplementation(m, (IMP)zh_swizzled_reactionCount);
-    // }
     (void)zh_swizzled_reactionCount;
 }
 
