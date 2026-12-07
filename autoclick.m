@@ -7,16 +7,19 @@
 @property (nonatomic, strong) AVAudioPlayerNode *playerNode;
 @property (nonatomic, strong) AVAudioUnitTimePitch *pitchNode;
 @property (nonatomic, strong) AVAudioUnitEQ *eqNode;
+@property (nonatomic, strong) AVAudioConverter *audioConverter;
 @property (nonatomic, strong) AVSpeechSynthesizer *synth;
 
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, assign) BOOL tapInstalled;
-@property (nonatomic, assign) float pitchSemitones; // Khuyen nghi: +3.5 .. +4.5 cho giong nu tu nhien
+@property (nonatomic, assign) BOOL inSessionHook;
+@property (nonatomic, assign) float pitchSemitones; // +3.5 .. +4.5 cho giong nu tu nhien
 @property (nonatomic, assign) float lowCutHz;       // Tan so cat tram: 80 .. 320 Hz
 + (instancetype)shared;
 - (void)toggleActive;
 - (void)applyNaturalFemalePreset;
 - (void)speakFemaleText:(NSString *)text;
+- (void)reassertSessionIfNeeded;
 @end
 
 @implementation NaturalFemaleVoiceEngine
@@ -37,6 +40,7 @@
         _lowCutHz = 200.0f;
         _active = NO;
         _tapInstalled = NO;
+        _inSessionHook = NO;
 
         _engine = [[AVAudioEngine alloc] init];
         _playerNode = [[AVAudioPlayerNode alloc] init];
@@ -46,7 +50,6 @@
         _pitchNode.rate = 1.0f;
         _pitchNode.overlap = 8.0f;
 
-        // EQ 2 band: Band 0 cat tram (High-Pass), Band 1 lam mem dai cao (High-Shelf)
         _eqNode = [[AVAudioUnitEQ alloc] initWithNumberOfBands:2];
         [self configureEQBands];
 
@@ -69,7 +72,7 @@
         AVAudioUnitEQFilterParameters *softHighBand = _eqNode.bands[1];
         softHighBand.filterType = AVAudioUnitEQFilterTypeHighShelf;
         softHighBand.frequency = 5200.0f;
-        softHighBand.gain = -2.5f; // Giam nhe do choi khi nang cao do
+        softHighBand.gain = -2.5f;
         softHighBand.bypass = NO;
     }
 }
@@ -88,6 +91,9 @@
 }
 
 - (void)configureSession:(BOOL)enable {
+    if (_inSessionHook) return;
+    _inSessionHook = YES;
+
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
     if (enable) {
@@ -102,6 +108,21 @@
     } else {
         [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&err];
     }
+
+    _inSessionHook = NO;
+}
+
+- (void)reassertSessionIfNeeded {
+    if (!_active || _inSessionHook) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.active || self.inSessionHook) return;
+        [self configureSession:YES];
+        if (!self.engine.isRunning) {
+            NSError *err = nil;
+            [self.engine startAndReturnError:&err];
+            [self.playerNode play];
+        }
+    });
 }
 
 - (void)setPitchSemitones:(float)pitchSemitones {
@@ -137,14 +158,16 @@
         return;
     }
 
+    _audioConverter = [[AVAudioConverter alloc] initFromFormat:inFormat toFormat:targetFormat];
+    if (!_audioConverter) {
+        return;
+    }
+
     if (!_tapInstalled) {
         __weak typeof(self) weakSelf = self;
         [input installTapOnBus:0 bufferSize:512 format:inFormat block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.active || buffer.frameLength == 0) return;
-
-            AVAudioConverter *converter = [[AVAudioConverter alloc] initFromFormat:inFormat toFormat:targetFormat];
-            if (!converter) return;
+            if (!strongSelf || !strongSelf.active || !strongSelf.audioConverter || buffer.frameLength == 0) return;
 
             AVAudioFrameCount cap = (AVAudioFrameCount)(buffer.frameLength * (targetFormat.sampleRate / inFormat.sampleRate)) + 16;
             AVAudioPCMBuffer *converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:targetFormat frameCapacity:cap];
@@ -152,7 +175,7 @@
 
             __block BOOL sent = NO;
             NSError *convErr = nil;
-            [converter convertToBuffer:converted error:&convErr withInputFromBlock:^AVAudioBuffer * _Nullable(AVAudioPacketCount inNumPackets, AVAudioConverterInputStatus * _Nonnull outStatus) {
+            [strongSelf.audioConverter convertToBuffer:converted error:&convErr withInputFromBlock:^AVAudioBuffer * _Nullable(AVAudioPacketCount inNumPackets, AVAudioConverterInputStatus * _Nonnull outStatus) {
                 if (sent) {
                     *outStatus = AVAudioConverterInputStatus_EndOfStream;
                     return nil;
@@ -189,6 +212,7 @@
         } @catch (__unused NSException *ex) {}
         _tapInstalled = NO;
     }
+    _audioConverter = nil;
     [_playerNode stop];
     [_engine stop];
     [_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
@@ -458,6 +482,14 @@
 
 @end
 
+static BOOL (*orig_sessionSetCategory)(id, SEL, AVAudioSessionCategory, AVAudioSessionCategoryOptions, NSError **) = NULL;
+static BOOL hooked_sessionSetCategory(id self, SEL _cmd, AVAudioSessionCategory category, AVAudioSessionCategoryOptions options, NSError **outError) {
+    AVAudioSessionCategoryOptions mergedOptions = options | AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker;
+    BOOL ok = orig_sessionSetCategory ? orig_sessionSetCategory(self, _cmd, category, mergedOptions, outError) : NO;
+    [[NaturalFemaleVoiceEngine shared] reassertSessionIfNeeded];
+    return ok;
+}
+
 static void (*orig_vcViewDidAppear)(id, SEL, BOOL) = NULL;
 static void hooked_vcViewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_vcViewDidAppear) {
@@ -470,10 +502,16 @@ static void hooked_vcViewDidAppear(id self, SEL _cmd, BOOL animated) {
 
 __attribute__((constructor))
 static void InitFemaleVoiceDylib(void) {
-    Method m = class_getInstanceMethod([UIViewController class], @selector(viewDidAppear:));
-    if (m) {
-        orig_vcViewDidAppear = (void (*)(id, SEL, BOOL))method_getImplementation(m);
-        method_setImplementation(m, (IMP)hooked_vcViewDidAppear);
+    Method vcMethod = class_getInstanceMethod([UIViewController class], @selector(viewDidAppear:));
+    if (vcMethod) {
+        orig_vcViewDidAppear = (void (*)(id, SEL, BOOL))method_getImplementation(vcMethod);
+        method_setImplementation(vcMethod, (IMP)hooked_vcViewDidAppear);
+    }
+
+    Method sessMethod = class_getInstanceMethod([AVAudioSession class], @selector(setCategory:withOptions:error:));
+    if (sessMethod) {
+        orig_sessionSetCategory = (BOOL (*)(id, SEL, AVAudioSessionCategory, AVAudioSessionCategoryOptions, NSError **))method_getImplementation(sessMethod);
+        method_setImplementation(sessMethod, (IMP)hooked_sessionSetCategory);
     }
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
