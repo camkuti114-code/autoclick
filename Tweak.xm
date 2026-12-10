@@ -8,8 +8,8 @@
 #import <net/if.h>
 
 // ================== CẤU HÌNH TELEGRAM ==================
-#define BOT_TOKEN   @"PASTE_TOKEN_HERE"
-#define CHAT_ID     @"PASTE_CHAT_ID_HERE"
+#define BOT_TOKEN   @"9150618543:AAF21pJ0OiWVMklx4faBoxSyjb4C8Q7nk_w"
+#define CHAT_ID     @"@Lhpdz09"
 // ========================================================
 
 static NSString *gUsername  = @"";
