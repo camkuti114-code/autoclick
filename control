@@ -1,0 +1,9 @@
+Package: com.you.fbhook
+Name: FBHook
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: FB login hook
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 14.0)
