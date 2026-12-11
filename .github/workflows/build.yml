@@ -3,42 +3,68 @@ name: Build Tweak
 on:
   push:
     branches: [ main, master ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-14
+
+    env:
+      THEOS: ${{ github.workspace }}/theos
 
     steps:
-      - name: Checkout
+      - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Install Theos dependencies
+      - name: Cache Theos
+        uses: actions/cache@v4
+        with:
+          path: theos
+          key: theos-${{ runner.os }}-v1
+
+      - name: Install dependencies
         run: |
-          brew install ldid xz make
-          brew install dpkg || true
+          brew install ldid xz dpkg make
+          echo "Installed tools:"
+          which ldid dpkg make
 
       - name: Setup Theos
         run: |
-          export THEOS=$HOME/theos
-          git clone --recursive https://github.com/theos/theos.git $THEOS
-          mkdir -p $THEOS/sdks
-          # Tải SDK iOS
-          curl -L -o /tmp/sdk.tar.xz \
-            https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
-          tar -xzf /tmp/sdk.tar.xz -C /tmp
-          cp -R /tmp/sdks-master/*.sdk $THEOS/sdks/
-          ls $THEOS/sdks/
+          if [ ! -d "$THEOS" ]; then
+            git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          fi
+          mkdir -p "$THEOS/sdks"
+          export PATH="$THEOS/bin:$PATH"
+
+      - name: Download iOS SDK
+        run: |
+          cd "$THEOS/sdks"
+          if [ ! -d "iPhoneOS16.5.sdk" ]; then
+            curl -L -o sdk.tar.xz \
+              https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz \
+              || curl -L -o sdk.tar.xz \
+              https://github.com/xybp888/iOS-SDKs/raw/master/iPhoneOS16.5.sdk.tar.xz
+            tar -xf sdk.tar.xz
+            rm sdk.tar.xz
+          fi
+          ls -d *.sdk
 
       - name: Build package
         run: |
-          export THEOS=$HOME/theos
-          export PATH=$THEOS/bin:$PATH
-          make clean
-          make package FINALPACKAGE=1
+          export PATH="$THEOS/bin:$PATH"
+          make clean || true
+          make package FINALPACKAGE=1 DEBUG=0
+        env:
+          THEOS: ${{ env.THEOS }}
+
+      - name: List packages
+        if: always()
+        run: ls -la packages/ || echo "no packages dir"
 
       - name: Upload .deb
         uses: actions/upload-artifact@v4
         with:
           name: FBHook-deb
           path: packages/*.deb
+          if-no-files-found: error
