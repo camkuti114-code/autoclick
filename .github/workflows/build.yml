@@ -2,46 +2,48 @@ name: Build FBHook Dylib
 
 on:
   push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install ldid
-        run: brew install ldid
-
-      - name: Download iOS SDK (theos official)
+      - name: Install tools and SDK
         run: |
           set -e
-          git clone --depth=1 https://github.com/theos/sdks.git /tmp/sdks
-          ls /tmp/sdks
-          # Chọn SDK mới nhất có sẵn
-          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -1)
-          echo "SDK_PATH=$SDK" >> $GITHUB_ENV
-          echo "Using: $SDK"
+          sudo apt-get update
+          sudo apt-get install -y git curl unzip clang lld llvm
 
-      - name: Compile dylib
+          mkdir -p /tmp/sdks
+          curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o /tmp/sdks.zip
+          unzip -q /tmp/sdks.zip -d /tmp/sdks_extract
+          SDK=$(find /tmp/sdks_extract -maxdepth 2 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
+          echo "SDK_PATH=$SDK" >> "$GITHUB_ENV"
+          echo "Using SDK: $SDK"
+
+      - name: Find FBHook.m and compile dylib
         run: |
           set -e
-          xcrun --sdk iphoneos clang \
-            -arch arm64 -arch arm64e \
+          SRC=$(find . -maxdepth 3 -name "FBHook.m" | head -n 1)
+          if [ -z "$SRC" ]; then
+            echo "Không tìm thấy file FBHook.m trong repo!"
+            exit 1
+          fi
+          echo "Compiling source: $SRC"
+          clang \
+            --target=arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
-            -miphoneos-version-min=14.0 \
             -dynamiclib \
             -fobjc-arc -O2 \
             -framework UIKit -framework Foundation \
             -o FBHook.dylib \
-            FBHook.m
+            "$SRC"
           ls -lh FBHook.dylib
-          file FBHook.dylib
-
-      - name: Sign with ldid
-        run: |
-          ldid -S FBHook.dylib
-          echo "Signed OK"
 
       - name: Upload dylib
         uses: actions/upload-artifact@v4
