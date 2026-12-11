@@ -1,124 +1,20 @@
-name: Build FBHook Dylib
-
-on:
-  push:
-    branches: [ main ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install tools and SDK
+      - name: Link object to dylib
         run: |
           set -e
-          sudo apt-get update
-          sudo apt-get install -y git curl unzip python3 clang
-
-          mkdir -p /tmp/theos/include/CydiaSubstrate /tmp/sdks
-          curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o /tmp/sdks.zip
-          unzip -q /tmp/sdks.zip -d /tmp/sdks_extract
           SDK=$(find /tmp/sdks_extract -maxdepth 2 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
-          echo "SDK_PATH=$SDK" >> "$GITHUB_ENV"
-          echo "Using SDK: $SDK"
-
-          cat << 'EOF' > /tmp/theos/include/substrate.h
-          #pragma once
-          #import <objc/runtime.h>
-          #ifdef __cplusplus
-          extern "C" {
-          #endif
-          void MSHookFunction(void *symbol, void *replace, void **result);
-          void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);
-          #ifdef __cplusplus
-          }
-          #endif
-          EOF
-          cp /tmp/theos/include/substrate.h /tmp/theos/include/CydiaSubstrate/substrate.h
-
-      - name: Preprocess and compile object
-        run: |
-          set -e
-          SRC=$(find . -maxdepth 5 -not -path '*/.*' \( -name "Tweak.xm" -o -name "FBHook.m" -o -name "Tweak.m" -o -name "*.xm" -o -name "*.mm" -o -name "*.m" \) | head -n 1)
-          if [ -z "$SRC" ]; then
-            echo "Không tìm thấy file mã nguồn trong repo."
+          if ! command -v ld64.lld >/dev/null 2>&1; then
+            echo "Runner Linux không có ld64.lld để liên kết .o thành .dylib Mach-O."
             exit 1
           fi
-          echo "Source file: $SRC"
-
-          python3 - "$SRC" /tmp/Tweak_preprocessed.mm << 'EOF'
-          import re, sys
-
-          src_path, dst_path = sys.argv[1], sys.argv[2]
-          text = open(src_path, encoding="utf-8", errors="ignore").read()
-
-          text = re.sub(r'#import\s+<substrate\.h>|#import\s+"substrate\.h"|#import\s+<CydiaSubstrate/substrate\.h>', '#import "substrate.h"', text)
-          text = re.sub(r'\bMSHookFunction\s*\(', '_stub_MSHookFunction(', text)
-          text = re.sub(r'\bMSHookMessageEx\s*\(', '_stub_MSHookMessageEx(', text)
-
-          lines = [
-              '#import <Foundation/Foundation.h>',
-              '#import <UIKit/UIKit.h>',
-              '#import <objc/runtime.h>',
-              '#import "substrate.h"',
-              '@interface NSURLSession (HookCompat)',
-              '- (void)_tgLogRequest:(id)request;',
-              '@end',
-              'extern "C" void MSHookFunction(void *symbol, void *replace, void **result);',
-              'extern "C" void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);',
-              'static inline void _stub_MSHookFunction(void *s, void *r, void **o) { MSHookFunction(s, r, o); }',
-              'static inline void _stub_MSHookMessageEx(Class c, SEL sel, IMP h, IMP *o) { MSHookMessageEx(c, sel, h, o); }'
-          ]
-
-          in_hook = False
-          for line in text.splitlines():
-              s = line.strip()
-              if s.startswith("%hook "):
-                  cls = s[6:].strip()
-                  lines.append(f"@interface {cls} (Hook)")
-                  lines.append("@end")
-                  lines.append(f"@implementation {cls} (Hook)")
-                  in_hook = True
-              elif s == "%end":
-                  if in_hook:
-                      lines.append("@end")
-                      in_hook = False
-              elif re.match(r'^\s*%ctor\b', line):
-                  lines.append(re.sub(r'^\s*%ctor\b', '__attribute__((constructor)) static void _logos_ctor()', line))
-              elif re.match(r'^\s*%dtor\b', line):
-                  lines.append(re.sub(r'^\s*%dtor\b', '__attribute__((destructor)) static void _logos_dtor()', line))
-              elif re.match(r'^\s*%new\b', line):
-                  lines.append(re.sub(r'^\s*%new\b', '', line))
-              elif "%orig" in line:
-                  lines.append(line.replace("%orig", "((id)nil)"))
-              else:
-                  lines.append(line)
-
-          open(dst_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
-          EOF
-
-          clang \
-            -x objective-c++ \
-            --target=arm64-apple-ios14.0 \
-            -isysroot "$SDK_PATH" \
-            -c \
-            -fobjc-arc -O2 \
-            -Wno-everything \
-            -I/tmp/theos/include \
-            -framework UIKit -framework Foundation \
-            -o /tmp/FBHook.o \
-            /tmp/Tweak_preprocessed.mm
-
-          tar -czf FBHook-build.tar.gz -C /tmp FBHook.o Tweak_preprocessed.mm
-          ls -lh FBHook-build.tar.gz
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: FBHook-build
-          path: FBHook-build.tar.gz
-          if-no-files-found: error
+          ld64.lld \
+            -arch arm64 \
+            -platform_version ios 14.0 16.5 \
+            -syslibroot "$SDK" \
+            -dylib \
+            -lSystem \
+            -lobjc \
+            -framework UIKit \
+            -framework Foundation \
+            -o FBHook.dylib \
+            /tmp/FBHook.o
+          ls -lh FBHook.dylib
