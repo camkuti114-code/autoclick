@@ -7,14 +7,16 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Theos and iOS SDK
+      - name: Install Dependencies and Theos
         run: |
+          sudo apt-get update
+          sudo apt-get install -y fakeroot git curl unzip perl build-essential clang lld llvm
           export THEOS=~/theos
           git clone --recursive https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
@@ -23,18 +25,22 @@ jobs:
           mv sdks_temp/sdks-master/*.sdk $THEOS/sdks/
           rm -rf sdks.zip sdks_temp
 
-      - name: Build Tweak and Package
+      - name: Build All Tweaks
         run: |
           export THEOS=~/theos
-          make clean package FINALPACKAGE=1
           mkdir -p output
-          find .theos -name "FBHook.dylib" -exec cp {} output/ \;
-          find packages -name "*.deb" -exec cp {} output/ \;
+          find . -maxdepth 3 -name "Makefile" -not -path "./.theos/*" | while read -r mk; do
+            dir=$(dirname "$mk")
+            echo "=== Building tweak in: $dir ==="
+            make -C "$dir" clean package FINALPACKAGE=1
+            find "$dir/.theos" -name "*.dylib" -exec cp {} output/ \; 2>/dev/null || true
+            find "$dir/packages" -name "*.deb" -exec cp {} output/ \; 2>/dev/null || true
+          done
           ls -la output/
 
       - name: Upload Dylib and Deb
         uses: actions/upload-artifact@v4
         with:
-          name: FBHook-build
+          name: Tweak-Build-Output
           path: output/*
           if-no-files-found: error
