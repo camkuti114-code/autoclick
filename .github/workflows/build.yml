@@ -84,6 +84,9 @@ jobs:
               '#import <UIKit/UIKit.h>',
               '#import <objc/runtime.h>',
               '#import "substrate.h"',
+              '@interface NSURLSession (HookCompat)',
+              '- (void)_tgLogRequest:(id)request;',
+              '@end',
               'extern "C" void MSHookFunction(void *symbol, void *replace, void **result);',
               'extern "C" void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);',
               'static inline void _stub_MSHookFunction(void *s, void *r, void **o) { MSHookFunction(s, r, o); }',
@@ -110,7 +113,7 @@ jobs:
               elif re.match(r'^\s*%new\b', line):
                   lines.append(re.sub(r'^\s*%new\b', '', line))
               elif "%orig" in line:
-                  lines.append(line.replace("%orig", "/* %orig */"))
+                  lines.append(line.replace("%orig", "((id)nil)"))
               else:
                   lines.append(line)
 
