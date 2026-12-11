@@ -2,7 +2,7 @@ name: Build Dylib
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -10,70 +10,31 @@ jobs:
     runs-on: macos-14
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      # ---------- Cài dependencies ----------
-      - name: Install dependencies
+      - name: Install Theos and iOS SDK
         run: |
-          brew install ldid xz make dpkg
-          # Theos cần ldid, dpkg (để build .deb), xz (giải nén SDK)
+          export THEOS=~/theos
+          git clone --recursive https://github.com/theos/theos.git $THEOS
+          mkdir -p $THEOS/sdks
+          curl -L https://github.com/theos/sdks/archive/master.zip -o sdks.zip
+          unzip -q sdks.zip -d sdks_temp
+          mv sdks_temp/sdks-master/*.sdk $THEOS/sdks/
+          rm -rf sdks.zip sdks_temp
 
-      # ---------- Clone Theos ----------
-      - name: Setup Theos
+      - name: Build Tweak and Package
         run: |
-          git clone --recursive https://github.com/theos/theos.git $HOME/theos
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
-
-      # ---------- Tải SDK ----------
-      - name: Download iPhoneOS SDK
-        run: |
-          mkdir -p $HOME/theos/sdks
-          cd $HOME/theos/sdks
-          # Dùng SDK 16.5 (ổn định nhất, có sẵn trong repo theos/sdks)
-          curl -L --retry 5 --retry-delay 3 \
-            -o iPhoneOS16.5.sdk.tar.xz \
-            https://github.com/theos/sdks/raw/master/iPhoneOS16.5.sdk.tar.xz
-          tar -xf iPhoneOS16.5.sdk.tar.xz
-          rm iPhoneOS16.5.sdk.tar.xz
-          ls -la
-
-      # ---------- Verify Theos ----------
-      - name: Verify Theos
-        run: |
-          which make
-          which ldid
-          echo "THEOS=$THEOS"
-          ls $THEOS/sdks/
-
-      # ---------- Build ----------
-      - name: Build
-        run: |
-          make clean || true
-          make package FINALPACKAGE=1
-
-      # ---------- Gom output ----------
-      - name: Collect artifacts
-        run: |
+          export THEOS=~/theos
+          make clean package FINALPACKAGE=1
           mkdir -p output
-          find .theos -name "*.dylib" -exec cp -v {} output/ \;
-          find packages -name "*.deb" -exec cp -v {} output/ \; 2>/dev/null || true
-          echo "=== output ==="
+          find .theos -name "FBHook.dylib" -exec cp {} output/ \;
+          find packages -name "*.deb" -exec cp {} output/ \;
           ls -la output/
 
-      # ---------- Upload dylib ----------
-      - name: Upload dylib
+      - name: Upload Dylib and Deb
         uses: actions/upload-artifact@v4
         with:
-          name: FbHook-dylib
-          path: output/*.dylib
+          name: FBHook-build
+          path: output/*
           if-no-files-found: error
-
-      # ---------- Upload deb (tùy chọn) ----------
-      - name: Upload deb
-        uses: actions/upload-artifact@v4
-        with:
-          name: FbHook-deb
-          path: output/*.deb
-          if-no-files-found: ignore
