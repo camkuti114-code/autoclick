@@ -13,11 +13,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install tools and SDK
+      - name: Install tools, Logos and SDK
         run: |
           set -e
           sudo apt-get update
-          sudo apt-get install -y git curl unzip clang lld llvm
+          sudo apt-get install -y git curl unzip perl clang lld llvm
+
+          git clone --depth=1 https://github.com/theos/theos.git /tmp/theos
 
           mkdir -p /tmp/sdks
           curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o /tmp/sdks.zip
@@ -26,24 +28,38 @@ jobs:
           echo "SDK_PATH=$SDK" >> "$GITHUB_ENV"
           echo "Using SDK: $SDK"
 
-      - name: Compile dylib
+      - name: Preprocess and compile dylib
         run: |
           set -e
-          SRC=$(find . -maxdepth 5 -not -path '*/.*' \( -name "FBHook.m" -o -name "Tweak.m" -o -name "Tweak.xm" -o -name "*.mm" -o -name "*.m" -o -name "*.xm" \) | head -n 1)
+          SRC=$(find . -maxdepth 5 -not -path '*/.*' \( -name "Tweak.xm" -o -name "FBHook.m" -o -name "Tweak.m" -o -name "*.xm" -o -name "*.mm" -o -name "*.m" \) | head -n 1)
           if [ -z "$SRC" ]; then
-            echo "Không tìm thấy file mã nguồn (.m / .mm / .xm) trong repo."
+            echo "Không tìm thấy file mã nguồn trong repo."
             exit 1
           fi
-          echo "Compiling: $SRC"
+          echo "Source file: $SRC"
+
+          if [[ "$SRC" == *.xm ]]; then
+            LOGOS_PL=$(find /tmp/theos -name "logos.pl" | head -n 1)
+            if [ -z "$LOGOS_PL" ]; then
+              echo "Không tìm thấy logos.pl trong /tmp/theos"
+              exit 1
+            fi
+            perl "$LOGOS_PL" "$SRC" > /tmp/Tweak_preprocessed.mm
+            INPUT_FILE="/tmp/Tweak_preprocessed.mm"
+          else
+            INPUT_FILE="$SRC"
+          fi
+
           clang \
             -x objective-c++ \
             --target=arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
             -dynamiclib \
             -fobjc-arc -O2 \
+            -I/tmp/theos/include \
             -framework UIKit -framework Foundation \
             -o FBHook.dylib \
-            "$SRC"
+            "$INPUT_FILE"
           ls -lh FBHook.dylib
 
       - name: Upload dylib
