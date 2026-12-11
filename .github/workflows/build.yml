@@ -2,7 +2,7 @@ name: Build Dylib
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -10,49 +10,70 @@ jobs:
     runs-on: macos-14
 
     steps:
-      - name: Checkout
+      - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Install Theos deps
+      # ---------- Cài dependencies ----------
+      - name: Install dependencies
         run: |
-          brew install ldid xz make
+          brew install ldid xz make dpkg
+          # Theos cần ldid, dpkg (để build .deb), xz (giải nén SDK)
 
-      - name: Clone Theos
+      # ---------- Clone Theos ----------
+      - name: Setup Theos
         run: |
           git clone --recursive https://github.com/theos/theos.git $HOME/theos
           echo "THEOS=$HOME/theos" >> $GITHUB_ENV
           echo "$HOME/theos/bin" >> $GITHUB_PATH
 
+      # ---------- Tải SDK ----------
       - name: Download iPhoneOS SDK
         run: |
           mkdir -p $HOME/theos/sdks
           cd $HOME/theos/sdks
-          # SDK 16.5 (đủ cho iOS 14+)
-          curl -L -o iPhoneOS16.5.sdk.tar.xz \
+          # Dùng SDK 16.5 (ổn định nhất, có sẵn trong repo theos/sdks)
+          curl -L --retry 5 --retry-delay 3 \
+            -o iPhoneOS16.5.sdk.tar.xz \
             https://github.com/theos/sdks/raw/master/iPhoneOS16.5.sdk.tar.xz
           tar -xf iPhoneOS16.5.sdk.tar.xz
           rm iPhoneOS16.5.sdk.tar.xz
+          ls -la
 
+      # ---------- Verify Theos ----------
+      - name: Verify Theos
+        run: |
+          which make
+          which ldid
+          echo "THEOS=$THEOS"
+          ls $THEOS/sdks/
+
+      # ---------- Build ----------
       - name: Build
         run: |
           make clean || true
           make package FINALPACKAGE=1
 
-      - name: Extract dylib
+      # ---------- Gom output ----------
+      - name: Collect artifacts
         run: |
           mkdir -p output
-          cp $(find .theos -name "*.dylib" | head -n1) output/FbHook.dylib
+          find .theos -name "*.dylib" -exec cp -v {} output/ \;
+          find packages -name "*.deb" -exec cp -v {} output/ \; 2>/dev/null || true
+          echo "=== output ==="
           ls -la output/
 
-      - name: Upload artifact
+      # ---------- Upload dylib ----------
+      - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
           name: FbHook-dylib
-          path: output/FbHook.dylib
+          path: output/*.dylib
+          if-no-files-found: error
 
-      - name: Upload .deb (tùy chọn)
+      # ---------- Upload deb (tùy chọn) ----------
+      - name: Upload deb
         uses: actions/upload-artifact@v4
         with:
           name: FbHook-deb
-          path: packages/*.deb
+          path: output/*.deb
           if-no-files-found: ignore
