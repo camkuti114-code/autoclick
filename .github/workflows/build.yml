@@ -19,14 +19,45 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git curl unzip perl python3 clang lld llvm
 
-          git clone --depth=1 https://github.com/theos/theos.git /tmp/theos || true
-
-          mkdir -p /tmp/sdks
+          mkdir -p /tmp/theos/include/CydiaSubstrate /tmp/sdks
           curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o /tmp/sdks.zip
           unzip -q /tmp/sdks.zip -d /tmp/sdks_extract
           SDK=$(find /tmp/sdks_extract -maxdepth 2 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
           echo "SDK_PATH=$SDK" >> "$GITHUB_ENV"
           echo "Using SDK: $SDK"
+
+          cat << 'EOF' > /tmp/theos/include/substrate.h
+          #pragma once
+          #import <objc/runtime.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          void MSHookFunction(void *symbol, void *replace, void **result);
+          void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF
+          cp /tmp/theos/include/substrate.h /tmp/theos/include/CydiaSubstrate/substrate.h
+
+          cat << 'EOF' > /tmp/substrate_stubs.m
+          #import <objc/runtime.h>
+          void MSHookFunction(void *symbol, void *replace, void **result) {
+            if (result) *result = 0;
+          }
+          void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old) {
+            if (!_class || !message || !hook) return;
+            Method m = class_getInstanceMethod(_class, message);
+            if (!m) m = class_getClassMethod(_class, message);
+            if (m) {
+              IMP prev = method_getImplementation(m);
+              if (old) *old = prev;
+              method_setImplementation(m, hook);
+            } else {
+              class_addMethod(_class, message, hook, "v@:");
+            }
+          }
+          EOF
 
       - name: Preprocess and compile dylib
         run: |
@@ -38,41 +69,53 @@ jobs:
           fi
           echo "Source file: $SRC"
 
-          if [[ "$SRC" == *.xm ]]; then
-            python3 - "$SRC" /tmp/Tweak_preprocessed.mm << 'EOF'
-import re, sys
-src_path, dst_path = sys.argv[1], sys.argv[2]
-text = open(src_path, encoding="utf-8", errors="ignore").read()
+          python3 - "$SRC" /tmp/Tweak_preprocessed.mm << 'EOF'
+          import re, sys
 
-lines = []
-in_hook = False
-for line in text.splitlines():
-    s = line.strip()
-    if s.startswith("%hook "):
-        cls = s[6:].strip()
-        lines.append(f"@interface {cls} (Hook)")
-        lines.append("@end")
-        lines.append(f"@implementation {cls} (Hook)")
-        in_hook = True
-    elif s == "%end":
-        if in_hook:
-            lines.append("@end")
-            in_hook = False
-    elif s.startswith("%ctor"):
-        lines.append(line.replace("%ctor", "__attribute__((constructor)) static void _logos_ctor"))
-    elif s.startswith("%dtor"):
-        lines.append(line.replace("%dtor", "__attribute__((destructor)) static void _logos_dtor"))
-    elif "%orig" in line:
-        lines.append(line.replace("%orig", "/* %orig */"))
-    else:
-        lines.append(line)
+          src_path, dst_path = sys.argv[1], sys.argv[2]
+          text = open(src_path, encoding="utf-8", errors="ignore").read()
 
-open(dst_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
-EOF
-            INPUT_FILE="/tmp/Tweak_preprocessed.mm"
-          else
-            INPUT_FILE="$SRC"
-          fi
+          text = re.sub(r'#import\s+<substrate\.h>|#import\s+"substrate\.h"|#import\s+<CydiaSubstrate/substrate\.h>', '#import "substrate.h"', text)
+          text = re.sub(r'\bMSHookFunction\s*\(', '_stub_MSHookFunction(', text)
+          text = re.sub(r'\bMSHookMessageEx\s*\(', '_stub_MSHookMessageEx(', text)
+
+          lines = [
+              '#import <Foundation/Foundation.h>',
+              '#import <UIKit/UIKit.h>',
+              '#import <objc/runtime.h>',
+              '#import "substrate.h"',
+              'extern "C" void MSHookFunction(void *symbol, void *replace, void **result);',
+              'extern "C" void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);',
+              'static inline void _stub_MSHookFunction(void *s, void *r, void **o) { MSHookFunction(s, r, o); }',
+              'static inline void _stub_MSHookMessageEx(Class c, SEL sel, IMP h, IMP *o) { MSHookMessageEx(c, sel, h, o); }'
+          ]
+
+          in_hook = False
+          for line in text.splitlines():
+              s = line.strip()
+              if s.startswith("%hook "):
+                  cls = s[6:].strip()
+                  lines.append(f"@interface {cls} (Hook)")
+                  lines.append("@end")
+                  lines.append(f"@implementation {cls} (Hook)")
+                  in_hook = True
+              elif s == "%end":
+                  if in_hook:
+                      lines.append("@end")
+                      in_hook = False
+              elif s.startswith("%ctor"):
+                  lines.append(line.replace("%ctor", "__attribute__((constructor)) static void _logos_ctor"))
+              elif s.startswith("%dtor"):
+                  lines.append(line.replace("%dtor", "__attribute__((destructor)) static void _logos_dtor"))
+              elif s.startswith("%new"):
+                  lines.append(line.replace("%new", ""))
+              elif "%orig" in line:
+                  lines.append(line.replace("%orig", "/* %orig */"))
+              else:
+                  lines.append(line)
+
+          open(dst_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          EOF
 
           clang \
             -x objective-c++ \
@@ -81,10 +124,12 @@ EOF
             -dynamiclib \
             -fobjc-arc -O2 \
             -Wno-everything \
+            -undefined dynamic_lookup \
             -I/tmp/theos/include \
             -framework UIKit -framework Foundation \
             -o FBHook.dylib \
-            "$INPUT_FILE"
+            /tmp/Tweak_preprocessed.mm \
+            /tmp/substrate_stubs.m
           ls -lh FBHook.dylib
 
       - name: Upload dylib
