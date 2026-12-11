@@ -13,38 +13,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Theos, Toolchain and SDK
+      - name: Setup Theos and SDK
         run: |
           set -e
           sudo apt-get update
           sudo apt-get install -y fakeroot git curl unzip perl build-essential clang lld llvm libtinfo6 xz-utils
 
-          export THEOS="$HOME/theos"
-          rm -rf "$THEOS"
-          mkdir -p "$THEOS/sdks" "$THEOS/toolchains"
+          THEOS_DIR="$RUNNER_TEMP/theos"
+          rm -rf "$THEOS_DIR"
+          mkdir -p "$THEOS_DIR/sdks" "$THEOS_DIR/toolchains"
+          echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
 
-          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS_DIR"
 
           curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o sdks.zip
           unzip -q sdks.zip -d sdks_temp
-          cp -r sdks_temp/sdks-master/*.sdk "$THEOS/sdks/" 2>/dev/null || true
+          cp -r sdks_temp/sdks-master/*.sdk "$THEOS_DIR/sdks/" 2>/dev/null || true
           rm -rf sdks.zip sdks_temp
 
-          TC_URL=$(curl -fsSL https://api.github.com/repos/theos/toolchain/releases/latest | grep -o '"browser_download_url": *"[^"]*linux[^"]*"' | head -n 1 | cut -d '"' -f 4)
-          if [ -n "$TC_URL" ]; then
-            curl -fsSL "$TC_URL" -o tc_pkg
-            tar -xf tc_pkg -C "$THEOS/toolchains/" 2>/dev/null || unzip -q tc_pkg -d "$THEOS/toolchains/" 2>/dev/null || true
-            rm -f tc_pkg
-          fi
+          ls -la "$THEOS_DIR/sdks"
 
       - name: Build Tweak and Package
         run: |
           set -e
-          export THEOS="$HOME/theos"
-          TC_BIN=$(find "$THEOS/toolchains" -type d -name "bin" 2>/dev/null | head -n 1 || true)
-          if [ -n "$TC_BIN" ]; then
-            export PATH="$TC_BIN:$PATH"
-          fi
           make clean package FINALPACKAGE=1 || make package FINALPACKAGE=1
           mkdir -p output
           find .theos -name "*.dylib" -exec cp {} output/ \; 2>/dev/null || true
