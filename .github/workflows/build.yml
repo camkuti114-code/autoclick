@@ -1,4 +1,4 @@
-name: Build Dylib (Theos)
+name: Build Dylib
 
 on:
   push:
@@ -10,39 +10,44 @@ jobs:
     runs-on: macos-14
 
     steps:
-      - name: Checkout repo
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Theos + dependencies
+      - name: Install tools
         run: |
           set -e
-          brew install ldid dpkg make xz fakeroot || true
-          # Cài Theos
+          brew install ldid xz dpkg make || true
+
+      - name: Setup Theos
+        run: |
+          set -e
           export THEOS=$HOME/theos
-          git clone --recursive https://github.com/theos/theos.git $THEOS
-          # Tải SDK mới nhất
+          rm -rf $THEOS
+          git clone --recursive --depth=1 https://github.com/theos/theos.git $THEOS
           mkdir -p $THEOS/sdks
-          curl -L -o /tmp/iphoneos.sdk.tar.xz \
-            https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
-          tar -xzf /tmp/iphoneos.sdk.tar.xz -C /tmp
-          cp -R /tmp/sdks-master/*.sdk $THEOS/sdks/ || true
-          ls $THEOS/sdks
+          # Tải SDK đúng (dùng bản theos/sdks chính thức)
+          git clone --depth=1 https://github.com/theos/sdks.git /tmp/sdks
+          cp -R /tmp/sdks/iPhoneOS*.sdk $THEOS/sdks/ 2>/dev/null || true
+          ls -la $THEOS/sdks
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
 
-      - name: Setup env
-        run: |
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
-
-      - name: Build (dylib + deb)
+      - name: Build
         run: |
           set -e
+          export THEOS=$HOME/theos
+          export PATH="$THEOS/bin:$PATH"
           make clean || true
-          make package FINALPACKAGE=1 DEBUG=0
+          make package FINALPACKAGE=1 DEBUG=0 2>&1 | tee build.log
 
-      - name: Collect artifacts
+      - name: Locate output
         run: |
+          echo "=== .theos/obj ==="
+          find .theos -type f -name "*.dylib" 2>/dev/null || true
+          echo "=== packages ==="
+          find packages -type f -name "*.deb" 2>/dev/null || true
           mkdir -p output
-          find .theos/obj -name "*.dylib" -exec cp {} output/ \; || true
+          find . -name "*.dylib" -not -path "*/sdks/*" -exec cp {} output/ \; || true
           find packages -name "*.deb" -exec cp {} output/ \; || true
           ls -la output
 
@@ -59,3 +64,10 @@ jobs:
           name: FBHook-deb
           path: output/*.deb
           if-no-files-found: warn
+
+      - name: Upload log (nếu lỗi)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
