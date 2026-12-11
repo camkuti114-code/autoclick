@@ -17,7 +17,7 @@ jobs:
         run: |
           set -e
           sudo apt-get update
-          sudo apt-get install -y git curl unzip perl python3 clang lld llvm
+          sudo apt-get install -y git curl unzip python3 clang
 
           mkdir -p /tmp/theos/include/CydiaSubstrate /tmp/sdks
           curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o /tmp/sdks.zip
@@ -40,26 +40,7 @@ jobs:
           EOF
           cp /tmp/theos/include/substrate.h /tmp/theos/include/CydiaSubstrate/substrate.h
 
-          cat << 'EOF' > /tmp/substrate_stubs.m
-          #import <objc/runtime.h>
-          void MSHookFunction(void *symbol, void *replace, void **result) {
-            if (result) *result = 0;
-          }
-          void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old) {
-            if (!_class || !message || !hook) return;
-            Method m = class_getInstanceMethod(_class, message);
-            if (!m) m = class_getClassMethod(_class, message);
-            if (m) {
-              IMP prev = method_getImplementation(m);
-              if (old) *old = prev;
-              method_setImplementation(m, hook);
-            } else {
-              class_addMethod(_class, message, hook, "v@:");
-            }
-          }
-          EOF
-
-      - name: Preprocess and compile dylib
+      - name: Preprocess and compile object
         run: |
           set -e
           SRC=$(find . -maxdepth 5 -not -path '*/.*' \( -name "Tweak.xm" -o -name "FBHook.m" -o -name "Tweak.m" -o -name "*.xm" -o -name "*.mm" -o -name "*.m" \) | head -n 1)
@@ -120,50 +101,24 @@ jobs:
           open(dst_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
           EOF
 
-          if command -v ld64.lld >/dev/null 2>&1; then
-            clang \
-              -x objective-c++ \
-              --target=arm64-apple-ios14.0 \
-              -isysroot "$SDK_PATH" \
-              -fuse-ld=ld64.lld \
-              -dynamiclib \
-              -fobjc-arc -O2 \
-              -Wno-everything \
-              -undefined dynamic_lookup \
-              -I/tmp/theos/include \
-              -framework UIKit -framework Foundation \
-              -o FBHook.dylib \
-              /tmp/Tweak_preprocessed.mm \
-              /tmp/substrate_stubs.m
-          else
-            clang \
-              -x objective-c++ \
-              --target=arm64-apple-ios14.0 \
-              -isysroot "$SDK_PATH" \
-              -c \
-              -fobjc-arc -O2 \
-              -Wno-everything \
-              -I/tmp/theos/include \
-              -framework UIKit -framework Foundation \
-              -o /tmp/tweak.o \
-              /tmp/Tweak_preprocessed.mm
-            clang \
-              -x objective-c \
-              --target=arm64-apple-ios14.0 \
-              -isysroot "$SDK_PATH" \
-              -c \
-              -fobjc-arc -O2 \
-              -Wno-everything \
-              -I/tmp/theos/include \
-              -o /tmp/stubs.o \
-              /tmp/substrate_stubs.m
-            cp /tmp/tweak.o FBHook.dylib
-          fi
-          ls -lh FBHook.dylib
+          clang \
+            -x objective-c++ \
+            --target=arm64-apple-ios14.0 \
+            -isysroot "$SDK_PATH" \
+            -c \
+            -fobjc-arc -O2 \
+            -Wno-everything \
+            -I/tmp/theos/include \
+            -framework UIKit -framework Foundation \
+            -o /tmp/FBHook.o \
+            /tmp/Tweak_preprocessed.mm
 
-      - name: Upload dylib
+          tar -czf FBHook-build.tar.gz -C /tmp FBHook.o Tweak_preprocessed.mm
+          ls -lh FBHook-build.tar.gz
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FBHook-dylib
-          path: FBHook.dylib
+          name: FBHook-build
+          path: FBHook-build.tar.gz
           if-no-files-found: error
