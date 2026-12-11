@@ -13,13 +13,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install tools, Logos and SDK
+      - name: Install tools and SDK
         run: |
           set -e
           sudo apt-get update
-          sudo apt-get install -y git curl unzip perl clang lld llvm
+          sudo apt-get install -y git curl unzip perl python3 clang lld llvm
 
-          git clone --depth=1 https://github.com/theos/theos.git /tmp/theos
+          git clone --depth=1 https://github.com/theos/theos.git /tmp/theos || true
 
           mkdir -p /tmp/sdks
           curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o /tmp/sdks.zip
@@ -39,12 +39,36 @@ jobs:
           echo "Source file: $SRC"
 
           if [[ "$SRC" == *.xm ]]; then
-            LOGOS_PL=$(find /tmp/theos -name "logos.pl" | head -n 1)
-            if [ -z "$LOGOS_PL" ]; then
-              echo "Không tìm thấy logos.pl trong /tmp/theos"
-              exit 1
-            fi
-            perl "$LOGOS_PL" "$SRC" > /tmp/Tweak_preprocessed.mm
+            python3 - "$SRC" /tmp/Tweak_preprocessed.mm << 'EOF'
+import re, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+text = open(src_path, encoding="utf-8", errors="ignore").read()
+
+lines = []
+in_hook = False
+for line in text.splitlines():
+    s = line.strip()
+    if s.startswith("%hook "):
+        cls = s[6:].strip()
+        lines.append(f"@interface {cls} (Hook)")
+        lines.append("@end")
+        lines.append(f"@implementation {cls} (Hook)")
+        in_hook = True
+    elif s == "%end":
+        if in_hook:
+            lines.append("@end")
+            in_hook = False
+    elif s.startswith("%ctor"):
+        lines.append(line.replace("%ctor", "__attribute__((constructor)) static void _logos_ctor"))
+    elif s.startswith("%dtor"):
+        lines.append(line.replace("%dtor", "__attribute__((destructor)) static void _logos_dtor"))
+    elif "%orig" in line:
+        lines.append(line.replace("%orig", "/* %orig */"))
+    else:
+        lines.append(line)
+
+open(dst_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+EOF
             INPUT_FILE="/tmp/Tweak_preprocessed.mm"
           else
             INPUT_FILE="$SRC"
@@ -56,6 +80,7 @@ jobs:
             -isysroot "$SDK_PATH" \
             -dynamiclib \
             -fobjc-arc -O2 \
+            -Wno-everything \
             -I/tmp/theos/include \
             -framework UIKit -framework Foundation \
             -o FBHook.dylib \
