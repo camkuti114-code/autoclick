@@ -26,16 +26,17 @@ jobs:
           echo "SDK_PATH=$SDK" >> "$GITHUB_ENV"
           echo "Using SDK: $SDK"
 
-      - name: Find FBHook.m and compile dylib
+      - name: Compile dylib
         run: |
           set -e
-          SRC=$(find . -maxdepth 3 -name "FBHook.m" | head -n 1)
+          SRC=$(find . -maxdepth 5 -not -path '*/.*' \( -name "FBHook.m" -o -name "Tweak.m" -o -name "Tweak.xm" -o -name "*.mm" -o -name "*.m" -o -name "*.xm" \) | head -n 1)
           if [ -z "$SRC" ]; then
-            echo "Không tìm thấy file FBHook.m trong repo!"
+            echo "Không tìm thấy file mã nguồn (.m / .mm / .xm) trong repo."
             exit 1
           fi
-          echo "Compiling source: $SRC"
+          echo "Compiling: $SRC"
           clang \
+            -x objective-c++ \
             --target=arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
             -dynamiclib \
