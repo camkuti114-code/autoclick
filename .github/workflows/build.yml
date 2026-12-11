@@ -103,12 +103,12 @@ jobs:
                   if in_hook:
                       lines.append("@end")
                       in_hook = False
-              elif s.startswith("%ctor"):
-                  lines.append(line.replace("%ctor", "__attribute__((constructor)) static void _logos_ctor"))
-              elif s.startswith("%dtor"):
-                  lines.append(line.replace("%dtor", "__attribute__((destructor)) static void _logos_dtor"))
-              elif s.startswith("%new"):
-                  lines.append(line.replace("%new", ""))
+              elif re.match(r'^\s*%ctor\b', line):
+                  lines.append(re.sub(r'^\s*%ctor\b', '__attribute__((constructor)) static void _logos_ctor()', line))
+              elif re.match(r'^\s*%dtor\b', line):
+                  lines.append(re.sub(r'^\s*%dtor\b', '__attribute__((destructor)) static void _logos_dtor()', line))
+              elif re.match(r'^\s*%new\b', line):
+                  lines.append(re.sub(r'^\s*%new\b', '', line))
               elif "%orig" in line:
                   lines.append(line.replace("%orig", "/* %orig */"))
               else:
