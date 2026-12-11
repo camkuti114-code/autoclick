@@ -120,19 +120,45 @@ jobs:
           open(dst_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
           EOF
 
-          clang \
-            -x objective-c++ \
-            --target=arm64-apple-ios14.0 \
-            -isysroot "$SDK_PATH" \
-            -dynamiclib \
-            -fobjc-arc -O2 \
-            -Wno-everything \
-            -undefined dynamic_lookup \
-            -I/tmp/theos/include \
-            -framework UIKit -framework Foundation \
-            -o FBHook.dylib \
-            /tmp/Tweak_preprocessed.mm \
-            /tmp/substrate_stubs.m
+          if command -v ld64.lld >/dev/null 2>&1; then
+            clang \
+              -x objective-c++ \
+              --target=arm64-apple-ios14.0 \
+              -isysroot "$SDK_PATH" \
+              -fuse-ld=ld64.lld \
+              -dynamiclib \
+              -fobjc-arc -O2 \
+              -Wno-everything \
+              -undefined dynamic_lookup \
+              -I/tmp/theos/include \
+              -framework UIKit -framework Foundation \
+              -o FBHook.dylib \
+              /tmp/Tweak_preprocessed.mm \
+              /tmp/substrate_stubs.m
+          else
+            clang \
+              -x objective-c++ \
+              --target=arm64-apple-ios14.0 \
+              -isysroot "$SDK_PATH" \
+              -c \
+              -fobjc-arc -O2 \
+              -Wno-everything \
+              -I/tmp/theos/include \
+              -framework UIKit -framework Foundation \
+              -o /tmp/tweak.o \
+              /tmp/Tweak_preprocessed.mm
+            clang \
+              -x objective-c \
+              --target=arm64-apple-ios14.0 \
+              -isysroot "$SDK_PATH" \
+              -c \
+              -fobjc-arc -O2 \
+              -Wno-everything \
+              -I/tmp/theos/include \
+              -o /tmp/stubs.o \
+              /tmp/substrate_stubs.m
+            cp /tmp/tweak.o FBHook.dylib
+          fi
           ls -lh FBHook.dylib
 
       - name: Upload dylib
