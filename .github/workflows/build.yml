@@ -1,73 +1,51 @@
-name: Build Dylib
+name: Build FBHook Dylib
 
 on:
   push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: macos-14
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install tools
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Download iOS SDK (theos official)
         run: |
           set -e
-          brew install ldid xz dpkg make || true
-
-      - name: Setup Theos
-        run: |
-          set -e
-          export THEOS=$HOME/theos
-          rm -rf $THEOS
-          git clone --recursive --depth=1 https://github.com/theos/theos.git $THEOS
-          mkdir -p $THEOS/sdks
-          # Tải SDK đúng (dùng bản theos/sdks chính thức)
           git clone --depth=1 https://github.com/theos/sdks.git /tmp/sdks
-          cp -R /tmp/sdks/iPhoneOS*.sdk $THEOS/sdks/ 2>/dev/null || true
-          ls -la $THEOS/sdks
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-          echo "$THEOS/bin" >> $GITHUB_PATH
+          ls /tmp/sdks
+          # Chọn SDK mới nhất có sẵn
+          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -1)
+          echo "SDK_PATH=$SDK" >> $GITHUB_ENV
+          echo "Using: $SDK"
 
-      - name: Build
+      - name: Compile dylib
         run: |
           set -e
-          export THEOS=$HOME/theos
-          export PATH="$THEOS/bin:$PATH"
-          make clean || true
-          make package FINALPACKAGE=1 DEBUG=0 2>&1 | tee build.log
+          xcrun --sdk iphoneos clang \
+            -arch arm64 -arch arm64e \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=14.0 \
+            -dynamiclib \
+            -fobjc-arc -O2 \
+            -framework UIKit -framework Foundation \
+            -o FBHook.dylib \
+            FBHook.m
+          ls -lh FBHook.dylib
+          file FBHook.dylib
 
-      - name: Locate output
+      - name: Sign with ldid
         run: |
-          echo "=== .theos/obj ==="
-          find .theos -type f -name "*.dylib" 2>/dev/null || true
-          echo "=== packages ==="
-          find packages -type f -name "*.deb" 2>/dev/null || true
-          mkdir -p output
-          find . -name "*.dylib" -not -path "*/sdks/*" -exec cp {} output/ \; || true
-          find packages -name "*.deb" -exec cp {} output/ \; || true
-          ls -la output
+          ldid -S FBHook.dylib
+          echo "Signed OK"
 
       - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
           name: FBHook-dylib
-          path: output/*.dylib
-          if-no-files-found: warn
-
-      - name: Upload deb
-        uses: actions/upload-artifact@v4
-        with:
-          name: FBHook-deb
-          path: output/*.deb
-          if-no-files-found: warn
-
-      - name: Upload log (nếu lỗi)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
+          path: FBHook.dylib
+          if-no-files-found: error
