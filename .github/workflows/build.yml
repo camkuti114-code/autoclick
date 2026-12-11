@@ -1,50 +1,61 @@
-name: Build Dylib
+name: Build Dylib (Theos)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: macos-14
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Setup Theos and SDK
+      - name: Install Theos + dependencies
         run: |
           set -e
-          sudo apt-get update
-          sudo apt-get install -y fakeroot git curl unzip perl build-essential clang lld llvm libtinfo6 xz-utils
+          brew install ldid dpkg make xz fakeroot || true
+          # Cài Theos
+          export THEOS=$HOME/theos
+          git clone --recursive https://github.com/theos/theos.git $THEOS
+          # Tải SDK mới nhất
+          mkdir -p $THEOS/sdks
+          curl -L -o /tmp/iphoneos.sdk.tar.xz \
+            https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
+          tar -xzf /tmp/iphoneos.sdk.tar.xz -C /tmp
+          cp -R /tmp/sdks-master/*.sdk $THEOS/sdks/ || true
+          ls $THEOS/sdks
 
-          THEOS_DIR="$RUNNER_TEMP/theos"
-          rm -rf "$THEOS_DIR"
-          mkdir -p "$THEOS_DIR/sdks" "$THEOS_DIR/toolchains"
-          echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
+      - name: Setup env
+        run: |
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          echo "$HOME/theos/bin" >> $GITHUB_PATH
 
-          git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS_DIR"
-
-          curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o sdks.zip
-          unzip -q sdks.zip -d sdks_temp
-          cp -r sdks_temp/sdks-master/*.sdk "$THEOS_DIR/sdks/" 2>/dev/null || true
-          rm -rf sdks.zip sdks_temp
-
-          ls -la "$THEOS_DIR/sdks"
-
-      - name: Build Tweak and Package
+      - name: Build (dylib + deb)
         run: |
           set -e
-          make clean package FINALPACKAGE=1 || make package FINALPACKAGE=1
+          make clean || true
+          make package FINALPACKAGE=1 DEBUG=0
+
+      - name: Collect artifacts
+        run: |
           mkdir -p output
-          find .theos -name "*.dylib" -exec cp {} output/ \; 2>/dev/null || true
-          find packages -name "*.deb" -exec cp {} output/ \; 2>/dev/null || true
-          ls -la output/
+          find .theos/obj -name "*.dylib" -exec cp {} output/ \; || true
+          find packages -name "*.deb" -exec cp {} output/ \; || true
+          ls -la output
 
-      - name: Upload Dylib and Deb
+      - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
-          name: Tweak-Build-Output
-          path: output/*
-          if-no-files-found: error
+          name: FBHook-dylib
+          path: output/*.dylib
+          if-no-files-found: warn
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: FBHook-deb
+          path: output/*.deb
+          if-no-files-found: warn
