@@ -13,15 +13,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Theos
-        uses: Randomblock1/theos-action@v1
-        with:
-          theos-dir: '~/theos'
+      - name: Setup Theos and SDK
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y fakeroot git curl unzip perl build-essential clang lld llvm libtinfo6 xz-utils
+
+          export THEOS="$HOME/theos"
+          mkdir -p "$THEOS/sdks" "$THEOS/toolchains" "$THEOS/bin"
+
+          if [ ! -d "$THEOS/.git" ]; then
+            git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          fi
+
+          curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.zip -o sdks.zip
+          unzip -q sdks.zip -d sdks_temp
+          cp -r sdks_temp/sdks-master/*.sdk "$THEOS/sdks/" 2>/dev/null || true
+          rm -rf sdks.zip sdks_temp
+
+          ls -la "$THEOS/sdks"
 
       - name: Build Tweak and Package
         run: |
-          export THEOS=~/theos
-          make clean package FINALPACKAGE=1
+          set -e
+          export THEOS="$HOME/theos"
+          make clean package FINALPACKAGE=1 || make package FINALPACKAGE=1
           mkdir -p output
           find .theos -name "*.dylib" -exec cp {} output/ \; 2>/dev/null || true
           find packages -name "*.deb" -exec cp {} output/ \; 2>/dev/null || true
