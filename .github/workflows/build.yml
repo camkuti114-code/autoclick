@@ -1,20 +1,50 @@
-      - name: Link object to dylib
+name: Build FBHook Dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos and SDKs
+        uses: waruhachi/theos-action@v2.6.6
+        with:
+          theos-src: "theos/theos"
+          theos-branch: "master"
+          sdks-src: "theos/sdks"
+          sdks-branch: "master"
+
+      - name: Build dylib
         run: |
           set -e
-          SDK=$(find /tmp/sdks_extract -maxdepth 2 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
-          if ! command -v ld64.lld >/dev/null 2>&1; then
-            echo "Runner Linux không có ld64.lld để liên kết .o thành .dylib Mach-O."
+          SRC=$(find . -maxdepth 5 -not -path '*/.*' \( -name "Tweak.xm" -o -name "FBHook.m" -o -name "Tweak.m" -o -name "*.xm" -o -name "*.mm" -o -name "*.m" \) | head -n 1)
+          if [ -z "$SRC" ]; then
+            echo "Không tìm thấy file mã nguồn trong repo."
             exit 1
           fi
-          ld64.lld \
-            -arch arm64 \
-            -platform_version ios 14.0 16.5 \
-            -syslibroot "$SDK" \
-            -dylib \
-            -lSystem \
-            -lobjc \
-            -framework UIKit \
-            -framework Foundation \
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || find / -name "iPhoneOS*.sdk" 2>/dev/null | head -n 1)
+          clang -x objective-c++ \
+            --target=arm64-apple-ios14.0 \
+            -isysroot "$SDK" \
+            -dynamiclib \
+            -fobjc-arc -O2 \
+            -Wno-everything \
+            -undefined dynamic_lookup \
+            -framework UIKit -framework Foundation \
             -o FBHook.dylib \
-            /tmp/FBHook.o
+            "$SRC"
           ls -lh FBHook.dylib
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: FBHook-dylib
+          path: FBHook.dylib
+          if-no-files-found: error
