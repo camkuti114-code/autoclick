@@ -13,27 +13,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Dependencies and Theos
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y fakeroot git curl unzip perl build-essential clang lld llvm libtinfo6 xz-utils
-          export THEOS=~/theos
-          git clone --recursive https://github.com/theos/theos.git $THEOS
-
-          mkdir -p $THEOS/toolchains $THEOS/sdks
-          curl -L https://github.com/theos/sdks/archive/master.zip -o sdks.zip
-          unzip -q sdks.zip -d sdks_temp
-          mv sdks_temp/sdks-master/*.sdk $THEOS/sdks/
-
-          curl -L https://github.com/kabiroberai/swift-toolchain-linux/releases/latest/download/swift-toolchain-linux-x86_64.tar.xz -o tc.tar.xz
-          tar -xf tc.tar.xz -C $THEOS/toolchains/
-          rm -rf sdks.zip sdks_temp tc.tar.xz
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-dir: '~/theos'
 
       - name: Build Tweak and Package
         run: |
           export THEOS=~/theos
-          TC_BIN=$(find "$THEOS/toolchains" -type d -name "bin" | head -n 1)
-          export PATH="$TC_BIN:$PATH"
           make clean package FINALPACKAGE=1
           mkdir -p output
           find .theos -name "*.dylib" -exec cp {} output/ \; 2>/dev/null || true
